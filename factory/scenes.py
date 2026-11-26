@@ -51,7 +51,7 @@ def obj_with_label(name, label, scale=1.0, size=46, max_w=3.9):
 # Каждый шаблон: (scene, params, dur) -> (группа_на_экране, сколько_секунд_использовано)
 
 def t_hook(s, p, dur):
-    z = zerek(p.get("emotion", "thinking"), 5.0).move_to(DOWN * 1.0)
+    z = zerek(p.get("emotion", "thinking"), 4.6).move_to(DOWN * 0.5)
     title = title_text(p.get("title", ""), size=84).move_to(UP * 4.9)
     q = OBJ.question().scale(0.7).move_to(UP * 2.6 + RIGHT * 2.9)
     s.play(FadeIn(z, shift=UP * 1.2, scale=0.7), run_time=0.6, rate_func=rate_functions.ease_out_back)
@@ -68,17 +68,19 @@ def t_show(s, p, dur):
     n = len(names)
     sc = {1: 1.7, 2: 1.15, 3: 0.95}[n]
     items = VGroup(*[obj_with_label(nm, lb, sc) for nm, lb in zip(names, labels)])
-    items.arrange(DOWN, buff=0.7)
-    if items.height > 9.4:
-        items.scale_to_fit_height(9.4)
+    items.arrange(DOWN, buff=0.6)
     top = p.get("title")
     grp = VGroup()
     if top:
-        tt = title_text(top, size=64, color=GLOW).move_to(UP * 6.3)
+        tt = title_text(top, size=60, color=GLOW).move_to(UP * 6.4)
         grp.add(tt)
-        items.move_to(UP * 0.9)
-    else:
+        if items.height > 8.0:
+            items.scale_to_fit_height(8.0)
         items.move_to(UP * 1.4)
+    else:
+        if items.height > 8.8:
+            items.scale_to_fit_height(8.8)
+        items.move_to(UP * 1.7)
     s.play(*( [FadeIn(grp, shift=DOWN * 0.3)] if top else []),
            LaggedStart(*[FadeIn(it, scale=0.6, shift=UP * 0.4) for it in items], lag_ratio=0.35),
            run_time=1.2, rate_func=rate_functions.ease_out_back)
@@ -112,9 +114,9 @@ def t_process(s, p, dur):
         if i < len(items) - 1:
             col.add(Arrow(UP * 0.5, DOWN * 0.5, color=SUN, stroke_width=10, max_tip_length_to_length_ratio=0.4))
     col.arrange(DOWN, buff=0.3)
-    if col.height > 10:
-        col.scale_to_fit_height(10)
-    col.move_to(UP * 1.0)
+    if col.height > 9:
+        col.scale_to_fit_height(9)
+    col.move_to(UP * 1.7)
     per = max(0.5, min(1.2, (dur - 0.5) / max(1, len(col))))
     used = 0
     for m in col:
@@ -126,11 +128,11 @@ def t_process(s, p, dur):
 
 def t_fact(s, p, dur):
     ex = title_text(p.get("exclaim", "Ойпырмай!"), size=90, color=SUN).move_to(UP * 6.2)
-    card_t = wrap_text(p.get("text", ""), 20, 56)
+    card_t = wrap_text(p.get("text", ""), 20, 54, max_w=7.2)
     card = VGroup(RoundedRectangle(corner_radius=0.35, width=card_t.width + 0.8, height=card_t.height + 0.6,
                                    stroke_color=GLOW, stroke_width=4, fill_color=BG_BOT, fill_opacity=0.9), card_t)
     card.move_to(UP * 3.3)
-    z = zerek(p.get("emotion", "surprised"), 4.4).move_to(DOWN * 1.6)
+    z = zerek(p.get("emotion", "surprised"), 3.8).move_to(DOWN * 0.8)
     s.play(FadeIn(z, scale=0.6, shift=UP), run_time=0.5, rate_func=rate_functions.ease_out_back)
     s.play(FadeIn(ex, scale=1.6), run_time=0.4, rate_func=rate_functions.ease_out_back)
     s.play(FadeIn(card, shift=UP * 0.4), run_time=0.5)
@@ -139,12 +141,12 @@ def t_fact(s, p, dur):
 
 
 def t_outro(s, p, dur):
-    z = zerek(p.get("emotion", "aha"), 4.3).move_to(UP * 0.2)
-    u = ushkyn(1.4).move_to(UP * 3.3 + RIGHT * 1.6)
+    z = zerek(p.get("emotion", "aha"), 4.0).move_to(UP * 0.9)
+    u = ushkyn(1.3).move_to(UP * 3.8 + RIGHT * 1.6)
     name = title_text("Ғылым әлемі", size=96, color=WHITE).move_to(UP * 5.6)
     btn_t = Text(p.get("text", "Жазыл!"), font=FONT, weight=BOLD, font_size=60, color=INK)
     btn = VGroup(RoundedRectangle(corner_radius=0.45, width=btn_t.width + 1.0, height=1.0, stroke_width=0,
-                                  fill_color=SUN, fill_opacity=1), btn_t).move_to(DOWN * 3.2)
+                                  fill_color=SUN, fill_opacity=1), btn_t).move_to(DOWN * 2.4)
     s.play(FadeIn(z, scale=0.6, shift=UP), Write(name), run_time=0.8)
     s.play(FadeIn(u, scale=0.2), FadeIn(btn, scale=0.5), run_time=0.5, rate_func=rate_functions.ease_out_back)
     bob(u, 0.15, 2.5)
@@ -192,7 +194,8 @@ TEMPLATES = {"hook": t_hook, "show": t_show, "compare": t_compare, "process": t_
 class Short(Scene):
     def construct(self):
         job = json.load(open(os.environ.get("JOB_FILE", "build/job.json"), encoding="utf-8"))
-        self.add(gradient_bg(), starfield())
+        bg, stars = gradient_bg(), starfield()
+        self.add(bg, stars)
         for i, sc in enumerate(job["scenes"]):
             dur = float(sc.get("dur", 3))
             if sc.get("audio") and os.path.exists(sc["audio"]):
@@ -202,10 +205,14 @@ class Short(Scene):
             fn = TEMPLATES.get(sc.get("template"), t_show)
             grp, used = fn(self, sc.get("params", {}), dur)
             self.wait(max(0.1, dur - used))
-            for m in grp.get_family():
-                m.clear_updaters()
-            sub.clear_updaters()
+            # убираем всё, что появилось в сцене (кроме фона и звёзд)
+            rest = [m for m in list(self.mobjects) + list(self.foreground_mobjects) if m is not bg and m is not stars]
+            for m in rest:
+                for f in m.get_family():
+                    f.clear_updaters()
             last = i == len(job["scenes"]) - 1
-            self.play(FadeOut(grp), FadeOut(sub), run_time=0.5 if last else 0.3)
-            self.remove_foreground_mobject(sub)
+            if rest:
+                self.play(*[FadeOut(m) for m in rest], run_time=0.5 if last else 0.3)
+            self.remove(*rest)
+            self.foreground_mobjects = []
         self.wait(0.3)
