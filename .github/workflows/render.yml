@@ -1,0 +1,57 @@
+name: Сборка Shorts
+
+on:
+  repository_dispatch:
+    types: [render]
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Файл задания"
+        default: "jobs/example.json"
+      chat_id:
+        description: "Chat ID в Telegram (куда прислать видео)"
+        required: false
+      quality:
+        description: "Качество"
+        type: choice
+        options: [draft, final]
+        default: draft
+
+concurrency:
+  group: render
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Системные пакеты
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libpango1.0-dev libcairo2-dev ffmpeg > /dev/null
+
+      - name: Python-пакеты
+        run: pip install -r requirements.txt
+
+      - name: Шрифты
+        run: |
+          mkdir -p ~/.fonts
+          cp assets/fonts/*.ttf ~/.fonts/
+          fc-cache -f
+
+      - name: Сборка видео
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          JOB_JSON: ${{ github.event_name == 'repository_dispatch' && toJSON(github.event.client_payload) || '' }}
+          JOB_PATH: ${{ inputs.job || 'jobs/example.json' }}
+          CHAT_ID: ${{ inputs.chat_id }}
+          QUALITY: ${{ inputs.quality }}
+        run: python -m factory.render "$JOB_PATH"
