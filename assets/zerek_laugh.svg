@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-260 -260 520 620"><g>
+
+<path d="M 80 265 Q 250 295 240 125 Q 235 75 200 85 Q 215 225 70 215 Z" fill="#DDE3EE"/>
+<circle cx="215" cy="105" r="12" fill="#5C6680" opacity="0.55"/><circle cx="232" cy="175" r="10" fill="#5C6680" opacity="0.55"/>
+<ellipse cx="0" cy="230" rx="120" ry="100" fill="#DDE3EE"/>
+<ellipse cx="0" cy="255" rx="62" ry="65" fill="#F7F9FC"/>
+<circle cx="-115" cy="-95" r="48" fill="#DDE3EE"/><circle cx="-115" cy="-90" r="26" fill="#F2B8C6"/>
+<circle cx="115" cy="-95" r="48" fill="#DDE3EE"/><circle cx="115" cy="-90" r="26" fill="#F2B8C6"/>
+<ellipse cx="0" cy="0" rx="165" ry="135" fill="#DDE3EE"/><circle cx="-100" cy="-65" r="11" fill="#5C6680" opacity="0.5"/><circle cx="-68" cy="-95" r="8" fill="#5C6680" opacity="0.5"/><circle cx="92" cy="-70" r="12" fill="#5C6680" opacity="0.5"/><circle cx="115" cy="-35" r="7" fill="#5C6680" opacity="0.5"/><circle cx="-125" cy="-15" r="7" fill="#5C6680" opacity="0.5"/><circle cx="-75" cy="205" r="14" fill="#5C6680" opacity="0.5"/><circle cx="62" cy="185" r="12" fill="#5C6680" opacity="0.5"/><circle cx="22" cy="285" r="10" fill="#5C6680" opacity="0.5"/><circle cx="-28" cy="255" r="8" fill="#5C6680" opacity="0.5"/><circle cx="92" cy="255" r="9" fill="#5C6680" opacity="0.5"/>
+<ellipse cx="0" cy="72" rx="80" ry="55" fill="#F7F9FC"/>
+
+<path d="M -82 -112 Q 0 -190 82 -112 Z" fill="#FFC94A"/>
+<path d="M -82 -112 L 82 -112" stroke="#E2553D" stroke-width="8" stroke-linecap="round"/>
+<path d="M 0 -125 q -14 -22 -30 -10 q -10 12 4 18 M 0 -125 q 14 -22 30 -10 q 10 12 -4 18" stroke="#E2553D" stroke-width="6" fill="none" stroke-linecap="round"/>
+<path d="M -95.4 3 Q -65 -39.2 -34.599999999999994 3" stroke="#14183A" stroke-width="10" fill="none" stroke-linecap="round"/><path d="M 34.599999999999994 3 Q 65 -39.2 95.4 3" stroke="#14183A" stroke-width="10" fill="none" stroke-linecap="round"/><path d="M -16 52 L 16 52 L 0 70 Z" fill="#E77A95"/><path d="M -45 78 Q 0 150 45 78 Z" fill="#14183A"/><path d="M -25 110 Q 0 138 25 110 Z" fill="#E77A95"/><ellipse cx="-120" cy="50" rx="24" ry="13" fill="#E77A95" opacity="0.5"/><ellipse cx="120" cy="50" rx="24" ry="13" fill="#E77A95" opacity="0.5"/></g></svg>

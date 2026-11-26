@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-110 -110 220 220"><g>
+<path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(0 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(45 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(90 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(135 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(180 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(225 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(270 0 0)"/><path d="M 0 0 m 0 -95.0 l 9.0 28.0 l -18.0 0 Z" fill="#FFE08A" transform="rotate(315 0 0)"/>
+<path d="M 0 -70.0 Q 62.0 -10.0 55.0 30.0 Q 45.0 70.0 0 70.0 Q -45.0 70.0 -55.0 30.0 Q -62.0 -10.0 0 -70.0 Z" fill="#FFC94A"/>
+<circle cx="-19.0" cy="18.0" r="13.0" fill="#FFF"/><circle cx="19.0" cy="18.0" r="13.0" fill="#FFF"/>
+<circle cx="-17.0" cy="20.0" r="7.5" fill="#14183A"/><circle cx="21.0" cy="20.0" r="7.5" fill="#14183A"/>
+<path d="M -11.0 42.0 Q 0 52.0 11.0 42.0" stroke="#14183A" stroke-width="4.0" fill="none" stroke-linecap="round"/>
+</g></svg>
