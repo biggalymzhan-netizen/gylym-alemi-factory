@@ -48,15 +48,51 @@ def tg_message(chat_id, text):
 
 
 # ---------- Звук ----------
-AF = ("highpass=f=80,afftdn=nf=-25,"
-      "silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
-      "silenceremove=start_periods=1:start_threshold=-45dB,areverse,"
-      "loudnorm=I=-16:TP=-1.5")
+TEMPO = float(os.environ.get("VOICE_TEMPO", "1.06"))   # ускорение речи без изменения тембра
 
 
-def clean_audio(src, dst):
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-af", AF,
+def voice_filter(tempo):
+    return ",".join([
+        "highpass=f=80",                                   # убрать гул
+        "afftdn=nf=-25",                                   # шумоподавление
+        "silenceremove=start_periods=1:start_threshold=-45dB",
+        "areverse,silenceremove=start_periods=1:start_threshold=-45dB,areverse",  # обрезать паузы
+        "equalizer=f=250:t=q:w=1:g=-2",                    # меньше «бубнения»
+        "equalizer=f=3500:t=q:w=1.2:g=3",                  # больше разборчивости
+        "deesser",                                         # мягче «с» и «ш»
+        "acompressor=threshold=-20dB:ratio=3:attack=10:release=150:makeup=2",  # ровная громкость
+        f"atempo={tempo:.3f}",                             # бодрее темп
+        "loudnorm=I=-16:TP=-1.5",                          # стандарт громкости YouTube
+    ])
+
+
+def clean_audio(src, dst, tempo=TEMPO):
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", src, "-af", voice_filter(tempo),
                     "-ar", "44100", "-ac", "1", dst], check=True)
+
+
+def add_music(video, out, music, volume=0.22):
+    """Тихая музыка под голосом; при речи музыка автоматически приглушается."""
+    d = duration(video)
+    fc = (f"[0:a]asplit=2[v1][v2];"
+          f"[1:a]volume={volume},afade=t=in:d=1,afade=t=out:st={max(0, d - 2):.2f}:d=2[m];"
+          f"[m][v1]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=400[md];"
+          f"[v2][md]amix=inputs=2:duration=first:normalize=0[a]")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-stream_loop", "-1", "-i", music,
+                    "-filter_complex", fc, "-map", "0:v", "-map", "[a]", "-c:v", "copy",
+                    "-c:a", "aac", "-b:a", "160k", "-shortest", out], check=True)
+
+
+def pick_music(job):
+    import glob, random
+    files = sorted(glob.glob("assets/music*.mp3") + glob.glob("assets/music/*.mp3"))
+    if job.get("music") == "none" or not files:
+        return None
+    if job.get("music"):
+        for f in files:
+            if job["music"] in os.path.basename(f):
+                return f
+    return random.Random(job.get("title", "")).choice(files)
 
 
 def duration(path):
@@ -76,7 +112,7 @@ def prepare(job):
             raw = sc["audio_path"]
         if raw:
             dst = f"{BUILD}/audio/s{i}.mp3"
-            clean_audio(raw, dst)
+            clean_audio(raw, dst, float(job.get("tempo", TEMPO)))
             sc["audio"] = dst
             sc["dur"] = round(duration(dst) + 0.2, 2)
         else:
@@ -114,6 +150,11 @@ def main():
         tg_message(chat, f"🎬 Собираю «{job.get('title', 'видео')}» ({'черновик' if quality == 'draft' else 'финал'})…")
         path = prepare(job)
         video = render(path, quality)
+        music = pick_music(job)
+        if music:
+            mixed = os.path.join(BUILD, "short_music.mp4")
+            add_music(video, mixed, music)
+            video = mixed
         size_mb = os.path.getsize(video) / 1e6
         print(f"OK: {video} ({size_mb:.1f} MB)")
         if TOKEN and chat:
