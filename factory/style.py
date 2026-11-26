@@ -113,34 +113,52 @@ def wrap_words(words, max_chars=22):
     return lines
 
 
-def karaoke_subtitle(text, duration, y=-5.3, size=50):
-    """Субтитр, где слова подсвечиваются по очереди в такт речи."""
+def karaoke_subtitle(text, duration, y=-4.4, size=52):
+    """Субтитры как в Shorts: короткими кусками по 1–2 строки,
+    текущее слово подсвечивается жёлтым. Кусок сменяется в такт речи."""
     words = text.replace("\n", " ").split()
-    lines = wrap_words(words)
-    rows = VGroup()
-    word_mobs = []
-    for line in lines:
-        row = Text(" ".join(line), font=FONT, weight=BOLD, font_size=size, color=WHITE)
-        k = 0
-        for w in line:
-            n = len(w.replace(" ", ""))
-            word_mobs.append(VGroup(*row.submobjects[k:k + n]))
-            k += n
-        rows.add(row)
-    rows.arrange(DOWN, buff=0.22)
-    if rows.width > 8.2:
-        rows.scale_to_fit_width(8.2)
-    box = RoundedRectangle(corner_radius=0.3, width=rows.width + 0.6, height=rows.height + 0.45,
-                           stroke_width=0, fill_color=INK, fill_opacity=0.72)
-    grp = VGroup(box, rows).move_to(UP * y)
-    # тайминг пропорционально длине слов
+    # куски не длиннее 2 строк по ~20 символов
+    lines = wrap_words(words, 20)
+    chunks = [lines[i:i + 2] for i in range(0, len(lines), 2)]
     lens = np.array([len(w) + 2 for w in words], dtype=float)
-    starts = np.concatenate([[0], np.cumsum(lens)[:-1]]) / lens.sum() * duration * 0.92
+    starts = np.concatenate([[0], np.cumsum(lens)[:-1]]) / lens.sum() * duration * 0.95
+
+    grp = VGroup()
+    meta = []          # (box, [слова], время_начала_куска)
+    wi = 0
+    for ch in chunks:
+        rows = VGroup()
+        wm = []
+        for line in ch:
+            row = Text(" ".join(line), font=FONT, weight=BOLD, font_size=size, color=WHITE)
+            k = 0
+            for w in line:
+                n = len(w)
+                wm.append(VGroup(*row.submobjects[k:k + n]))
+                k += n
+            rows.add(row)
+        rows.arrange(DOWN, buff=0.18)
+        if rows.width > 8.0:
+            rows.scale_to_fit_width(8.0)
+        box = RoundedRectangle(corner_radius=0.3, width=rows.width + 0.6, height=rows.height + 0.45,
+                               stroke_width=0, fill_color=INK, fill_opacity=0.75)
+        c = VGroup(box, rows).move_to(UP * y)
+        grp.add(c)
+        meta.append((box, wm, starts[wi], starts[wi:wi + len(wm)]))
+        wi += len(wm)
     grp.k_t = 0.0
 
-    def hl(m, dt):
+    def upd(m, dt):
         m.k_t += dt
-        for wm, st in zip(word_mobs, starts):
-            wm.set_color(SUN if m.k_t >= st else WHITE)
-    grp.add_updater(hl)
+        cur = 0
+        for i, (_, _, st, _) in enumerate(meta):
+            if m.k_t >= st:
+                cur = i
+        for i, (box, wm, _, wst) in enumerate(meta):
+            on = i == cur
+            box.set_fill(opacity=0.75 if on else 0)
+            for w, t0 in zip(wm, wst):
+                w.set_fill(SUN if (on and m.k_t >= t0) else WHITE, opacity=1 if on else 0)
+    upd(grp, 0)
+    grp.add_updater(upd)
     return grp
