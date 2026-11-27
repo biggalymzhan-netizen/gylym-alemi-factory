@@ -47,6 +47,97 @@ def obj_with_label(name, label, scale=1.0, size=46, max_w=3.9):
     return g
 
 
+# ---------------- ПЕРЕХОДЫ ----------------
+def whoosh_path():
+    """Короткий звук «вжух» (синтезируется один раз)."""
+    path = os.path.join(ASSETS, "whoosh.wav")
+    if not os.path.exists(path):
+        import wave
+        sr, dur = 44100, 0.45
+        n = int(sr * dur)
+        rng = np.random.default_rng(1)
+        noise = rng.standard_normal(n)
+        t = np.linspace(0, 1, n)
+        # «свист» ветра: фильтр с плавающей частотой + огибающая
+        out, y, prev = np.zeros(n), 0.0, 0.0
+        for i in range(n):
+            a = 0.02 + 0.25 * t[i]          # фильтр открывается
+            y += a * (noise[i] - y)
+            out[i] = y - prev * 0.6
+            prev = y
+        env = np.sin(np.pi * t) ** 2
+        out = out * env
+        out = (out / (np.abs(out).max() + 1e-9) * 0.5 * 32767).astype(np.int16)
+        with wave.open(path, "w") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+            w.writeframes(out.tobytes())
+    return path
+
+
+def tr_slide(s, rest):
+    """Всё уезжает вверх — как пролистывание ленты Shorts."""
+    s.play(*[m.animate.shift(UP * 16) for m in rest], run_time=0.35, rate_func=rate_functions.ease_in_cubic)
+
+
+def tr_zoom(s, rest):
+    """Влетаем внутрь кадра."""
+    s.play(*[m.animate.scale(2.6, about_point=ORIGIN).set_opacity(0) for m in rest],
+           run_time=0.4, rate_func=rate_functions.ease_in_quad)
+
+
+def tr_flash(s, rest):
+    """Вспышка — перед «Ойпырмай!»."""
+    fl = Rectangle(width=9.4, height=16.4, stroke_width=0, fill_color=WHITE, fill_opacity=0)
+    s.add(fl)
+    s.play(fl.animate.set_fill(opacity=0.85), *[m.animate.scale(1.15).set_opacity(0) for m in rest],
+           run_time=0.2)
+    s.remove(*rest)
+    s.play(fl.animate.set_fill(opacity=0), run_time=0.25)
+    s.remove(fl)
+
+
+def tr_spark(s, rest):
+    """Фирменный: Ұшқын пролетает через экран и «стирает» сцену светящимся следом."""
+    u = ushkyn(1.1).move_to(DL * 9)
+    trail = VGroup(*[Line(DL * 9, DL * 9, stroke_color=c, stroke_width=w, stroke_opacity=o)
+                     for c, w, o in [(SUN, 120, 0.25), (SUN, 50, 0.6), (WHITE, 14, 0.9)]])
+    s.add(trail, u)
+    path = Line(LEFT * 6 + DOWN * 9, RIGHT * 6 + UP * 9)
+    t = ValueTracker(0)
+
+    def upd_u(m):
+        m.move_to(path.point_from_proportion(t.get_value()))
+
+    def upd_trail(g):
+        a = path.point_from_proportion(max(0, t.get_value() - 0.35))
+        b = path.point_from_proportion(t.get_value())
+        for ln in g:
+            ln.put_start_and_end_on(a, b + 1e-3 * RIGHT)
+    u.add_updater(upd_u)
+    trail.add_updater(upd_trail)
+    s.play(t.animate.set_value(1), *[m.animate.set_opacity(0) for m in rest],
+           run_time=0.7, rate_func=rate_functions.ease_in_out_sine)
+    u.clear_updaters(); trail.clear_updaters()
+    s.remove(u, trail)
+
+
+TRANSITIONS = {"slide": tr_slide, "zoom": tr_zoom, "flash": tr_flash, "spark": tr_spark}
+
+
+def pick_transition(scenes, i):
+    """Переход ПОСЛЕ сцены i. Можно задать в сценарии: "transition": "spark"."""
+    if scenes[i].get("transition") in TRANSITIONS:
+        return scenes[i]["transition"]
+    nxt = scenes[i + 1]["template"]
+    if scenes[i]["template"] == "hook":
+        return "zoom"
+    if nxt == "fact":
+        return "flash"
+    if nxt == "outro":
+        return "spark"
+    return "slide"
+
+
 # ---------------- ШАБЛОНЫ ----------------
 # Каждый шаблон: (scene, params, dur) -> (группа_на_экране, сколько_секунд_использовано)
 
@@ -212,7 +303,12 @@ class Short(Scene):
                     f.clear_updaters()
             last = i == len(job["scenes"]) - 1
             if rest:
-                self.play(*[FadeOut(m) for m in rest], run_time=0.5 if last else 0.3)
+                if last:
+                    self.play(*[FadeOut(m) for m in rest], run_time=0.5)
+                else:
+                    kind = pick_transition(job["scenes"], i)
+                    self.add_sound(whoosh_path(), gain=-12 if kind == "slide" else -9)
+                    TRANSITIONS[kind](self, rest)
             self.remove(*rest)
             self.foreground_mobjects = []
         self.wait(0.3)

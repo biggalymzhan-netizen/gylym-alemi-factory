@@ -13,7 +13,7 @@ import traceback
 import urllib.request
 import urllib.parse
 
-BUILD = "build"
+BUILD = os.environ.get("BUILD_DIR", "build")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 
 
@@ -155,6 +155,9 @@ def main():
             mixed = os.path.join(BUILD, "short_music.mp4")
             add_music(video, mixed, music)
             video = mixed
+        if os.environ.get("VIDEO_OUT"):
+            import shutil
+            shutil.copy(video, os.environ["VIDEO_OUT"])
         size_mb = os.path.getsize(video) / 1e6
         print(f"OK: {video} ({size_mb:.1f} MB)")
         if TOKEN and chat:

@@ -1,0 +1,103 @@
+"""База проектов (роликов) на SQLite.
+
+Этапы проекта (stage):
+  writing   — агент пишет сценарий
+  review    — сценарий ждёт одобрения
+  approved  — одобрен, ждёт записи голоса
+  voiced    — все сцены озвучены, ждёт сборки
+  rendering — собирается
+  ready     — готовая заготовка (видео собрано)
+  published — опубликовано
+  cancelled — отменён
+"""
+import json
+import sqlite3
+import time
+from .config import DB_PATH
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  topic TEXT NOT NULL,
+  row INTEGER,
+  stage TEXT NOT NULL,
+  script TEXT,
+  messages TEXT,
+  voices TEXT,
+  review_msg_id INTEGER,
+  video TEXT,
+  created REAL,
+  updated REAL
+);
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+def conn():
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init():
+    with conn() as c:
+        c.executescript(SCHEMA)
+
+
+def _row(r):
+    if r is None:
+        return None
+    d = dict(r)
+    for k in ("script", "messages", "voices"):
+        d[k] = json.loads(d[k]) if d.get(k) else ([] if k != "script" else None)
+    return d
+
+
+def create(topic, row=None):
+    now = time.time()
+    with conn() as c:
+        cur = c.execute("INSERT INTO projects(topic,row,stage,voices,messages,created,updated) VALUES(?,?,?,?,?,?,?)",
+                        (topic, row, "writing", "[]", "[]", now, now))
+        return cur.lastrowid
+
+
+def get(pid):
+    with conn() as c:
+        return _row(c.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone())
+
+
+def by_review_msg(msg_id):
+    with conn() as c:
+        return _row(c.execute("SELECT * FROM projects WHERE review_msg_id=?", (msg_id,)).fetchone())
+
+
+def update(pid, **kw):
+    sets, vals = [], []
+    for k, v in kw.items():
+        if k in ("script", "messages", "voices"):
+            v = json.dumps(v, ensure_ascii=False)
+        sets.append(f"{k}=?")
+        vals.append(v)
+    sets.append("updated=?")
+    vals.append(time.time())
+    vals.append(pid)
+    with conn() as c:
+        c.execute(f"UPDATE projects SET {', '.join(sets)} WHERE id=?", vals)
+
+
+def list_stage(*stages):
+    q = ",".join("?" * len(stages))
+    with conn() as c:
+        return [_row(r) for r in c.execute(f"SELECT * FROM projects WHERE stage IN ({q}) ORDER BY id", stages)]
+
+
+def kv_get(k, default=None):
+    with conn() as c:
+        r = c.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+        return json.loads(r["v"]) if r else default
+
+
+def kv_set(k, v):
+    with conn() as c:
+        c.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                  (k, json.dumps(v, ensure_ascii=False)))

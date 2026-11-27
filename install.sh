@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Установка бота «Ғылым әлемі» на чистый сервер Ubuntu 24.04.
+# Запуск (под root):
+#   curl -fsSL https://raw.githubusercontent.com/biggalymzhan-netizen/gylym-alemi-factory/main/install.sh | bash
+set -euo pipefail
+
+REPO="${REPO:-https://github.com/biggalymzhan-netizen/gylym-alemi-factory.git}"
+DIR="${DIR:-/opt/gylym}"
+USER_NAME="gylym"
+say() { echo -e "\n\033[1;36m▶ $*\033[0m"; }
+
+[ "$(id -u)" = "0" ] || { echo "Запусти под root"; exit 1; }
+[ -z "${NO_TTY:-}" ] && exec < /dev/tty   # чтобы вопросы работали даже при запуске через curl | bash
+
+say "1/7 Системные пакеты (3–5 минут)…"
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq git python3-venv python3-dev build-essential pkg-config \
+  ffmpeg libcairo2-dev libpango1.0-dev fontconfig > /dev/null
+
+say "2/7 Файл подкачки (страховка памяти при сборке видео)…"
+if ! swapon --show | grep -q swap; then
+  fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile > /dev/null && swapon /swapfile
+  grep -q '/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+
+say "3/7 Пользователь и код…"
+id "$USER_NAME" &>/dev/null || useradd -m -s /bin/bash "$USER_NAME"
+if [ -d "$DIR/.git" ]; then
+  sudo -u "$USER_NAME" git -C "$DIR" pull -q
+else
+  git clone -q "$REPO" "$DIR"
+  chown -R "$USER_NAME:$USER_NAME" "$DIR"
+fi
+
+say "4/7 Python-окружение (5–10 минут, это нормально)…"
+sudo -u "$USER_NAME" python3 -m venv "$DIR/.venv"
+sudo -u "$USER_NAME" "$DIR/.venv/bin/pip" install -q --upgrade pip
+sudo -u "$USER_NAME" "$DIR/.venv/bin/pip" install -q -r "$DIR/requirements-bot.txt"
+
+say "5/7 Шрифты…"
+mkdir -p /usr/local/share/fonts/gylym
+cp "$DIR"/assets/fonts/*.ttf /usr/local/share/fonts/gylym/
+fc-cache -f > /dev/null
+
+say "6/7 Ключи…"
+ENV="$DIR/.env"
+if [ ! -f "$ENV" ]; then
+  echo "Вставь значения (Ctrl+Shift+V или правый клик) и нажми Enter."
+  echo "Секретные ключи при вставке НЕ видны на экране — так и должно быть."
+  read -rsp "  Токен Telegram-бота: " TG; echo
+  read -rp  "  Chat ID (число): " CHAT
+  read -rsp "  Ключ Anthropic (sk-ant-...): " ANT; echo
+  read -rsp "  Ключ Gemini (Enter — пропустить): " GEM; echo
+  read -rsp "  Ключ YouTube API (Enter — пропустить): " YT; echo
+  cat > "$ENV" <<EOF
+TELEGRAM_BOT_TOKEN=$TG
+TELEGRAM_CHAT_ID=$CHAT
+ANTHROPIC_API_KEY=$ANT
+GEMINI_API_KEY=$GEM
+YOUTUBE_API_KEY=$YT
+EOF
+  chown "$USER_NAME:$USER_NAME" "$ENV"; chmod 600 "$ENV"
+else
+  echo "  .env уже есть — оставляю как есть."
+fi
+
+GJ="$DIR/google.json"
+if [ ! -f "$GJ" ]; then
+  echo
+  echo "Теперь доступ к Google Таблице."
+  echo "Открой скачанный JSON-файл сервисного аккаунта в Блокноте, выдели всё (Ctrl+A), скопируй,"
+  echo "вставь сюда, нажми Enter, затем Ctrl+D."
+  cat > "$GJ"
+  chown "$USER_NAME:$USER_NAME" "$GJ"; chmod 600 "$GJ"
+  python3 -c "import json;d=json.load(open('$GJ'));print('  ✓ Сервисный аккаунт:', d['client_email'])" \
+    || { echo "  ✗ Это не похоже на JSON-ключ. Удали файл: rm $GJ и запусти установку ещё раз."; exit 1; }
+fi
+
+say "7/7 Автозапуск…"
+cat > /etc/systemd/system/gylym-bot.service <<EOF
+[Unit]
+Description=Gylym Alemi Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$USER_NAME
+WorkingDirectory=$DIR
+ExecStart=$DIR/.venv/bin/python -m bot.main
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /usr/local/bin/gylym-update <<EOF
+#!/usr/bin/env bash
+# Обновить бота после изменений на GitHub
+set -e
+sudo -u $USER_NAME git -C $DIR pull
+sudo -u $USER_NAME $DIR/.venv/bin/pip install -q -r $DIR/requirements-bot.txt
+systemctl restart gylym-bot
+echo "✓ Обновлено и перезапущено"
+EOF
+chmod +x /usr/local/bin/gylym-update
+
+echo
+read -rp "Ты выключила триггеры в старом боте (Apps Script)? [y/n] " OK
+systemctl daemon-reload
+systemctl enable gylym-bot > /dev/null
+if [ "$OK" = "y" ]; then
+  systemctl restart gylym-bot
+  sleep 5
+  systemctl --no-pager --lines=5 status gylym-bot || true
+  echo -e "\n\033[1;32m✓ Готово! Бот должен написать в Telegram «🟢 Бот запущен на сервере».\033[0m"
+else
+  echo "Выключи триггеры и запусти бота командой:  systemctl start gylym-bot"
+fi
+echo "Журнал бота:  journalctl -u gylym-bot -f      Обновление:  gylym-update"

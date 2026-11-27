@@ -1,4 +1,21 @@
-# Ғылым әлемі: завод Shorts 🐆
+# Ғылым әлемі: бот и завод Shorts 🐆
+
+## Сервер (основной режим)
+Бот и сборка видео работают на одном сервере (Ubuntu 24.04).
+
+Установка — под root на сервере:
+```
+curl -fsSL https://raw.githubusercontent.com/biggalymzhan-netizen/gylym-alemi-factory/main/install.sh | bash
+```
+- Обновить после изменений на GitHub: `gylym-update`
+- Журнал бота: `journalctl -u gylym-bot -f`
+- Перезапуск: `systemctl restart gylym-bot`
+- Ключи: `/opt/gylym/.env`, доступ к таблице: `/opt/gylym/google.json` (в репозиторий НЕ попадают)
+
+Команды в Telegram: `/help`, `/план 30`, `/пакет 7`, `/запись`, `/очередь`, `/shorts Тема`.
+
+---
+## Завод на GitHub Actions (запасной вариант)
 
 Автоматическая сборка вертикальных видео для канала «Ғылым әлемі».
 Задание (сценарий + голос) → анимация в стиле канала → готовое видео приходит в Telegram.
