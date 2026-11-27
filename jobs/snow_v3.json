@@ -1,0 +1,21 @@
+{
+ "title": "Қар неге ақ?",
+ "quality": "draft",
+ "music": "none",
+ "scenes": [
+  {"template": "hook", "sub": "Қар неге ақ? Оны біреу ақ бояумен бояды ма?",
+   "params": {"title": "Қар неге ақ?", "emotion": "thinking"}},
+  {"template": "show", "sub": "Қар — өте ұсақ мұз кристалдарынан тұрады. Кристалл дегеніміз — мұздың қырлы түйіршігі.",
+   "params": {"objects": ["snowflake"], "labels": ["Мұз кристалы"]}},
+  {"template": "reflect", "sub": "Мұздың өзі мөлдір, түссіз. Ал қар — ақ! Қалай екен?",
+   "params": {"left": {"obj": "ice", "mode": "pass", "label": "Мұз — мөлдір"},
+              "right": {"obj": "snowflake", "mode": "scatter", "label": "Қар — ақ"}}},
+  {"template": "reflect", "sub": "Күн сәулесі кристалдардың қырларына соғылып, әр жаққа шашырайды.",
+   "params": {"obj": "snowflake", "mode": "scatter"}},
+  {"template": "color_mix", "sub": "Барлық түс араласып кетеді де, көзімізге ақ болып көрінеді.",
+   "params": {"label": "ақ"}},
+  {"template": "fact", "sub": "Жаңа жауған қар күн сәулесінің шамамен 80–90 пайызын шағылыстырады. Сондықтан тауда көзілдірік керек!",
+   "params": {"exclaim": "Ойпырмай!", "text": "Қар жарықтың 80–90%-ын шағылыстырады", "emotion": "surprised"}},
+  {"template": "outro", "sub": "Жазыл, келесі сұрақта кездесеміз!", "params": {"text": "Жазыл!"}}
+ ]
+}

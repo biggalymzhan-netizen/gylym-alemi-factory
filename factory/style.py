@@ -38,6 +38,7 @@ def glow(radius, color, layers=30, max_op=0.45, spread=1.6):
         r = radius * (1 + i * spread / layers)
         g.add(Circle(radius=r, stroke_width=0, fill_color=color,
                      fill_opacity=max_op / layers * 3 * (1 - i / layers) ** 1.5))
+    g.is_glow = True       # свечение не учитывается при расчёте размера объекта
     return g
 
 

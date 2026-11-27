@@ -14,7 +14,7 @@ import sys
 import threading
 import traceback
 
-from . import agent, config as C, db, ideas, sheets
+from . import agent, config as C, db, ideas, review, sheets
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +64,22 @@ class Service:
         mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
         db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid)
         sheets.set_status(row, "Сценарий")
+        self._note_missing(script)
         return pid
+
+    def _note_missing(self, script):
+        miss = [m for m in (script.get("missing") or []) if m]
+        if miss:
+            have = db.kv_get("missing_objects", [])
+            for m in miss:
+                if m not in have:
+                    have.append(m)
+            db.kv_set("missing_objects", have[-40:])
+
+    def missing_list(self):
+        have = db.kv_get("missing_objects", [])
+        self.ui.send("🎨 Объекты, которых не хватало агенту (дорисовать в следующее обновление):\n" +
+                     ("\n".join(f"• {m}" for m in have) if have else "пока пусто"))
 
     def revise(self, pid, request, mode="script"):
         """Правка ответом. mode: 'script' — на сценарий, 'preview'/'video' — правка анимации."""
@@ -82,6 +97,7 @@ class Service:
         except Exception as e:
             self.ui.send(f"⚠️ #{pid}: {e}")
             return
+        self._note_missing(script)
         # голос сохраняем для фраз, текст которых не изменился
         old, voices = p["script"]["scenes"], list(p["voices"] or [])
         new_voices = [voices[i] if i < len(old) and i < len(voices) and voices[i]
@@ -243,7 +259,13 @@ class Service:
             voices.append(None)
         voices[idx] = {"file_id": file_id, "duration": duration}
         words = len(p["script"]["scenes"][idx]["voice"].split())
-        note = " (длинновато — можно бодрее)" if duration > words * 0.9 + 4 else ""
+        notes = []
+        if duration > words * 0.9 + 4:
+            notes.append("длинновато — можно бодрее")
+        lvl = self._take_level(file_id)
+        if lvl:
+            notes.append(lvl)
+        note = f" ({'; '.join(notes)})" if notes else ""
         db.update(pid, voices=voices)
         self.ui.send(f"✅ #{pid} фраза {idx + 1} принята{note}", kb([(f"🔁 Перезаписать", f"a|redo|{pid}|{idx}")]))
         p = db.get(pid)
@@ -253,6 +275,22 @@ class Service:
             self.renders.put((pid, "final"))
             self.ui.send(f"🏭 #{pid} озвучен полностью — отправил на сборку.")
         self._next()
+
+    def _take_level(self, file_id):
+        """Скачать дубль и проверить громкость: тихо / перегруз. Ошибки сети — молча пропускаем."""
+        import requests
+        import tempfile
+        try:
+            api = f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}"
+            path = requests.get(f"{api}/getFile", params={"file_id": file_id}, timeout=20).json()["result"]["file_path"]
+            data = requests.get(f"https://api.telegram.org/file/bot{C.TELEGRAM_BOT_TOKEN}/{path}", timeout=30).content
+            with tempfile.NamedTemporaryFile(suffix=".oga") as f:
+                f.write(data)
+                f.flush()
+                return review.voice_take_check(f.name)
+        except Exception as e:
+            log.warning("take level: %s", e)
+            return ""
 
     def redo(self, pid, idx):
         p = db.get(pid)
@@ -284,6 +322,10 @@ class Service:
             v = voices[i] if i < len(voices) else None
             d = {"template": sc["template"], "sub": sc["voice"], "params": sc.get("params", {}),
                  "audio_file_id": "" if preview or not v else v["file_id"]}
+            if preview:
+                rate = self._speech_rate()
+                if rate:                     # тайминг превью по твоему реальному темпу речи
+                    d["dur"] = round(0.5 + rate * len(sc["voice"]), 2)
             if sc.get("transition"):
                 d["transition"] = sc["transition"]
             scenes.append(d)
@@ -305,6 +347,16 @@ class Service:
                     [{"text": "📺 Текст для YouTube", "callback_data": f"a|meta|{pid}"},
                      {"text": "✅ Опубликовано", "callback_data": f"a|pub|{pid}"}],
                     [{"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{pid}"}]]}}
+
+    def _speech_rate(self):
+        """Секунд на символ по уже записанным фразам (после ускорения и обрезки пауз ≈ ×0.88)."""
+        secs = chars = 0
+        for p in db.list_stage("voiced", "rendering", "ready", "published")[-15:]:
+            for sc, v in zip(p["script"]["scenes"], p["voices"] or []):
+                if v and v.get("duration"):
+                    secs += v["duration"]
+                    chars += len(sc["voice"])
+        return secs * 0.88 / chars if chars > 200 else None
 
     def _render_worker(self):
         while True:
@@ -351,9 +403,11 @@ class Service:
         if ok and preview:
             if m:
                 db.update(pid, preview_msg_id=int(m.group(1)))
+            self.check_video(pid, out, os.path.join(work, "b", "job.json"), kind)
             shutil.rmtree(work, ignore_errors=True)
         elif ok:
             db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
+            self.check_video(pid, out, os.path.join(work, "b", "job.json"), kind)
             shutil.rmtree(work, ignore_errors=True)
         else:
             tail = (r.stderr or r.stdout or "")[-600:]
@@ -363,6 +417,35 @@ class Service:
             else:
                 db.update(pid, stage="voiced")
                 self.ui.send(f"❌ #{pid}: ошибка сборки.\n{tail}", kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
+
+    # ---------------- КОНТРОЛЁР ----------------
+    def check_video(self, pid, video, job_path, kind):
+        """Автопроверка после сборки: технические замеры + взгляд Claude на раскадровку."""
+        p = db.get(pid)
+        try:
+            job = json.load(open(job_path, encoding="utf-8")) if os.path.exists(job_path) else None
+            res = review.review(video, p["script"], job, use_ai=db.kv_get("review_ai", True))
+        except Exception as e:
+            log.warning("review: %s", e)
+            return
+        db.kv_set(f"review_{pid}", {"res": res, "kind": kind})
+        btns = kb([("🛠 Исправить по замечаниям", f"a|autofix|{pid}"), ("👌 Оставить", f"a|noop|0")]) \
+            if res.get("issues") else None
+        self.ui.send(review.format_review(pid, res, kind), btns)
+
+    def autofix(self, pid):
+        saved = db.kv_get(f"review_{pid}")
+        if not saved or not saved["res"].get("issues"):
+            self.ui.send("Замечаний для исправления нет.")
+            return
+        mode = "preview" if saved["kind"] == "preview" else "video"
+        self.revise(pid, review.fix_request(saved["res"]), mode)
+
+    def toggle_review(self):
+        on = not db.kv_get("review_ai", True)
+        db.kv_set("review_ai", on)
+        self.ui.send("🔍 Проверка видео глазами Claude: " + ("включена" if on else
+                     "выключена (остаются только технические проверки, бесплатно)"))
 
     def rebuild(self, pid):
         p = db.get(pid)
@@ -411,7 +494,31 @@ class Service:
         self.ui.send(f"✅ В трекере: «{topic}»\n\n{comp}\n\nОценка:\n{rel}",
                      kb([("🎬 Сделать Shorts", f"a|new|{row}")]))
 
+    def backup(self):
+        """Копия базы проектов в Telegram (раз в неделю): на случай поломки сервера."""
+        try:
+            import requests
+            with open(C.DB_PATH, "rb") as f:
+                requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendDocument",
+                              data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": "💾 Резервная копия базы бота (bot.db)"},
+                              files={"document": ("bot.db", f)}, timeout=60)
+        except Exception as e:
+            log.warning("backup: %s", e)
+
+    def cleanup(self, days=30):
+        """Удалить с сервера видео опубликованных роликов старше N дней (в Telegram они остаются)."""
+        import time
+        n = 0
+        for p in db.list_stage("published"):
+            v = p.get("video")
+            if v and os.path.exists(v) and time.time() - os.path.getmtime(v) > days * 86400:
+                os.remove(v)
+                n += 1
+        return n
+
     def weekly(self):
+        self.backup()
+        self.cleanup()
         free = sheets.rows_with_status("Идея")
         msg = f"🗓 Новая неделя! Идей в очереди: {len(free)}."
         if len(free) < 7:

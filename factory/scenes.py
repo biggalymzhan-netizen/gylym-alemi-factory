@@ -9,7 +9,7 @@
     ...
   ]
 }
-Шаблоны: hook, show, compare, process, fact, outro, sky_scatter.
+Шаблоны: hook, show, compare, process, fact, outro, sky_scatter, reflect, color_mix.
 """
 import json
 import os
@@ -89,10 +89,10 @@ def tr_flash(s, rest):
     """Вспышка — перед «Ойпырмай!»."""
     fl = Rectangle(width=9.4, height=16.4, stroke_width=0, fill_color=WHITE, fill_opacity=0)
     s.add(fl)
-    s.play(fl.animate.set_fill(opacity=0.85), *[m.animate.scale(1.15).set_opacity(0) for m in rest],
-           run_time=0.2)
+    s.play(fl.animate.set_fill(opacity=0.45), *[m.animate.scale(1.12).set_opacity(0) for m in rest],
+           run_time=0.15)
     s.remove(*rest)
-    s.play(fl.animate.set_fill(opacity=0), run_time=0.25)
+    s.play(fl.animate.set_fill(opacity=0), run_time=0.18)
     s.remove(fl)
 
 
@@ -152,69 +152,270 @@ def t_hook(s, p, dur):
     return VGroup(z, title, q), 1.4
 
 
+# ---------- общие помощники v3 ----------
+CONTENT_Y = 2.4        # центр зоны объектов (между верхом кадра и субтитрами)
+CONTENT_H = 8.8        # высота зоны объектов
+
+
+def buddy(s, emotion="happy"):
+    """Маленький Зерек в правом нижнем углу — «рассказывает» сцену."""
+    z = zerek(emotion if emotion in ("happy", "thinking", "aha", "surprised", "laugh") else "happy", 2.1)
+    z.move_to(RIGHT * 3.15 + DOWN * 2.55)
+    s.play(FadeIn(z, shift=LEFT * 1.2), run_time=0.35, rate_func=rate_functions.ease_out_back)
+    bob(z, 0.05, 2.0, 0.7)
+    return z, 0.35
+
+
+def cue_times(sub, labels, dur, n):
+    """Когда показывать каждый объект: в момент, когда его называют в речи.
+    Ищем начало подписи (первые 4 буквы слова) в тексте фразы; не нашли — равномерно."""
+    text = (sub or "").lower()
+    out = []
+    for i in range(n):
+        lb = (labels[i] if i < len(labels) else "") or ""
+        t = None
+        for w in lb.lower().split():
+            w = "".join(ch for ch in w if ch.isalpha())[:4]
+            if len(w) >= 3 and w in text:
+                t = text.index(w) / max(1, len(text)) * dur * 0.95
+                break
+        if t is None:
+            t = dur * 0.55 * i / max(1, n)
+        out.append(t)
+    out[0] = min(out[0], 0.2)
+    for i in range(1, n):                       # строго по очереди, с зазором
+        out[i] = max(out[i], out[i - 1] + 0.7)
+    return out
+
+
+def core_of(o):
+    """Сам объект без свечения — по нему считаем размер и место."""
+    parts = [m for m in o.submobjects if not getattr(m, "is_glow", False)] if isinstance(o, VGroup) else [o]
+    return VGroup(*parts) if parts else o
+
+
+def obj_live(name, label, height, size=56, max_w=7.0):
+    """Объект нужной высоты (без учёта свечения) + подпись + невидимая рамка для раскладки."""
+    o = OBJ.make(name)
+    c = core_of(o)
+    k = height / max(c.height, 0.01)
+    if c.width * k > height * 1.8:                 # длинные объекты (волна, луч) — по ширине
+        k = height * 1.8 / c.width
+    o.scale(k)
+    o.shift(-core_of(o).get_center())
+    OBJ.alive(name, o)
+    g = VGroup(o)
+    c = core_of(o)
+    box_parts = [c]
+    if label:
+        lb = label_text(label, size=size, max_w=max_w).next_to(c, DOWN, buff=0.3)
+        g.add(lb)
+        box_parts.append(lb)
+    bb = VGroup(*box_parts)
+    frame = Rectangle(width=bb.width + 0.1, height=bb.height + 0.1, stroke_width=0, fill_opacity=0).move_to(bb)
+    g.add(frame)
+    g.obj, g.frame = o, frame
+    return g
+
+
+def place(items, center, max_h, max_w=7.4, buff=0.6):
+    """Расставить объекты столбиком по их рамкам (свечение не мешает) и вписать в зону."""
+    ph = VGroup(*[Rectangle(width=it.frame.width, height=it.frame.height) for it in items]).arrange(DOWN, buff=buff)
+    k = min(1.0, max_h / ph.height, max_w / ph.width)
+    ph.scale(k).move_to(center)
+    for it, p in zip(items, ph):
+        it.scale(k, about_point=it.frame.get_center())
+        it.shift(p.get_center() - it.frame.get_center())
+    return items
+
+
+def put(it, point):
+    it.shift(point - it.frame.get_center())
+    return it
+
+
+def wait_until(s, used, t):
+    if t > used + 0.05:
+        s.wait(t - used)
+        return t
+    return used
+
+
 def t_show(s, p, dur):
     names = p.get("objects", ["question"])[:3]
-    labels = p.get("labels", [""] * len(names))
+    labels = (p.get("labels") or [])[:len(names)]
     labels += [""] * (len(names) - len(labels))
     n = len(names)
-    sc = {1: 1.7, 2: 1.15, 3: 0.95}[n]
-    items = VGroup(*[obj_with_label(nm, lb, sc) for nm, lb in zip(names, labels)])
-    items.arrange(DOWN, buff=0.6)
-    top = p.get("title")
-    grp = VGroup()
-    if top:
-        tt = title_text(top, size=60, color=GLOW).move_to(UP * 6.4)
-        grp.add(tt)
-        if items.height > 8.0:
-            items.scale_to_fit_height(8.0)
-        items.move_to(UP * 1.4)
-    else:
-        if items.height > 8.8:
-            items.scale_to_fit_height(8.8)
-        items.move_to(UP * 1.7)
-    s.play(*( [FadeIn(grp, shift=DOWN * 0.3)] if top else []),
-           LaggedStart(*[FadeIn(it, scale=0.6, shift=UP * 0.4) for it in items], lag_ratio=0.35),
-           run_time=1.2, rate_func=rate_functions.ease_out_back)
-    for i, it in enumerate(items):
+    h = {1: 4.6, 2: 3.2, 3: 2.3}[n]
+    items = place([obj_live(nm, lb, h) for nm, lb in zip(names, labels)], UP * CONTENT_Y, CONTENT_H)
+    col = VGroup(*items)
+    z, used = buddy(s, p.get("emotion", "happy"))
+    times = cue_times(p.get("_sub", ""), labels, dur, n)
+    for i, (it, t) in enumerate(zip(items, times)):
+        used = wait_until(s, used, t)
+        it.save_state()
+        s.play(FadeIn(it, scale=0.4, shift=UP * 0.5), run_time=0.6, rate_func=rate_functions.ease_out_back)
+        used += 0.6
         bob(it, 0.07, 1.5, i)
-    grp.add(items)
-    return grp, 1.2
+    return VGroup(col, z), used
 
 
 def t_compare(s, p, dur):
     L, R = p.get("left", {}), p.get("right", {})
-    a = obj_with_label(L.get("obj", "question"), L.get("label", ""), 0.72, 40, 3.5).move_to(LEFT * 2.25 + UP * 1.2)
-    b = obj_with_label(R.get("obj", "question"), R.get("label", ""), 0.72, 40, 3.5).move_to(RIGHT * 2.25 + UP * 1.2)
-    vs = Text("vs", font=FONT, weight=BOLD, font_size=56, color=SUN).move_to(UP * 3.2)
-    grp = VGroup(a, b, vs)
-    if p.get("title"):
-        grp.add(title_text(p["title"], size=64, color=GLOW).move_to(UP * 5.6))
-    s.play(FadeIn(a, shift=RIGHT * 0.8), FadeIn(b, shift=LEFT * 0.8), FadeIn(vs, scale=2),
-           *([FadeIn(grp[3])] if len(grp) > 3 else []), run_time=0.9, rate_func=smooth)
+    a = put(obj_live(L.get("obj", "question"), L.get("label", ""), 2.3, 50, 3.9), LEFT * 2.2 + UP * 2.8)
+    b = put(obj_live(R.get("obj", "question"), R.get("label", ""), 2.3, 50, 3.9), RIGHT * 2.2 + UP * 2.8)
+    vs = Text("vs", font=FONT, weight=BOLD, font_size=72, color=SUN).move_to(UP * 5.6)
+    z, used = buddy(s, p.get("emotion", "thinking"))
+    s.play(FadeIn(a, shift=RIGHT * 1.0), FadeIn(vs, scale=2), run_time=0.6, rate_func=smooth)
+    used += 0.6
     bob(a, 0.08, 1.6, 0)
+    t = cue_times(p.get("_sub", ""), [L.get("label", ""), R.get("label", "")], dur, 2)[1]
+    used = wait_until(s, used, min(t, dur * 0.6))
+    s.play(FadeIn(b, shift=LEFT * 1.0), run_time=0.6, rate_func=smooth)
+    used += 0.6
     bob(b, 0.08, 1.6, 1.5)
-    return grp, 0.9
+    return VGroup(a, b, vs, z), used
 
 
 def t_process(s, p, dur):
     steps = p.get("steps", [])[:3]
-    items = [obj_with_label(st.get("obj", "question"), st.get("label", ""), 0.85) for st in steps]
-    col = VGroup()
+    labels = [st.get("label", "") for st in steps]
+    items = place([obj_live(st.get("obj", "question"), st.get("label", ""), 2.0, 50) for st in steps],
+                  UP * CONTENT_Y, CONTENT_H, buff=1.4)
+    arrows = []
+    for a_, b_ in zip(items, items[1:]):
+        top, bot = a_.frame.get_bottom(), b_.frame.get_top()
+        arrows.append(Arrow(top, bot, buff=0.12, color=SUN, stroke_width=14, max_tip_length_to_length_ratio=0.45))
+    col = VGroup(*items, *arrows)
+    z, used = buddy(s, p.get("emotion", "happy"))
+    times = cue_times(p.get("_sub", ""), labels, dur, len(items))
     for i, it in enumerate(items):
-        col.add(it)
-        if i < len(items) - 1:
-            col.add(Arrow(UP * 0.5, DOWN * 0.5, color=SUN, stroke_width=10, max_tip_length_to_length_ratio=0.4))
-    col.arrange(DOWN, buff=0.3)
-    if col.height > 9:
-        col.scale_to_fit_height(9)
-    col.move_to(UP * 1.7)
-    per = max(0.5, min(1.2, (dur - 0.5) / max(1, len(col))))
-    used = 0
-    for m in col:
-        anim = GrowArrow(m) if isinstance(m, Arrow) else FadeIn(m, scale=0.6)
-        s.play(anim, run_time=per * (0.6 if isinstance(m, Arrow) else 1))
-        used += per * (0.6 if isinstance(m, Arrow) else 1)
-    return col, used
+        if i > 0:
+            used = wait_until(s, used, times[i] - 0.4)
+            s.play(GrowArrow(arrows[i - 1]), run_time=0.4)
+            used += 0.4
+        else:
+            used = wait_until(s, used, times[0])
+        s.play(FadeIn(it, scale=0.5), run_time=0.5, rate_func=rate_functions.ease_out_back)
+        used += 0.5
+        bob(it, 0.06, 1.5, i)
+    return VGroup(col, z), used
+
+
+# ---------- свет: отражение и рассеяние ----------
+RAINBOW = [CORAL, WARM, SUN, GREEN, BLUE, "#3B5BDB", PURPLE]
+
+
+def beam(a, b, color=WHITE, width=12):
+    core = Line(a, b, stroke_width=width, color=color)
+    halo = Line(a, b, stroke_width=width * 3.5, color=color, stroke_opacity=0.18)
+    return VGroup(halo, core)
+
+
+def scatter_rays(center, n=14, r0=0.9, r1=3.4, seed=2, white=False):
+    rnd = random.Random(seed)
+    rays = VGroup()
+    for i in range(n):
+        ang = i * TAU / n + rnd.uniform(-0.12, 0.12)
+        d = np.array([np.cos(ang), np.sin(ang), 0])
+        col = WHITE if white else RAINBOW[i % len(RAINBOW)]
+        rays.add(beam(center + d * r0, center + d * rnd.uniform(r0 + (r1 - r0) * 0.7, r1), col, 9))
+    return rays
+
+
+def light_hit(s, obj, sun_pt, mode, ray_len=3.4):
+    """Луч от солнца к объекту; mode='scatter' — разлетается во все стороны, 'pass' — проходит насквозь."""
+    core = core_of(obj)
+    c, w = core.get_center(), core.width
+    d = (c - sun_pt) / np.linalg.norm(c - sun_pt)
+    hit = c - d * w * 0.35
+    b1 = beam(sun_pt, hit)
+    s.play(Create(b1), run_time=0.7, rate_func=rate_functions.ease_in_sine)
+    out = VGroup(b1)
+    if mode == "pass":
+        b2 = beam(hit, c + d * (w * 0.5 + ray_len * 0.9))
+        s.play(Create(b2), run_time=0.5, rate_func=linear)
+        out.add(b2)
+    else:
+        flash = glow(w * 0.16, WHITE, layers=20, max_op=0.55, spread=0.9).move_to(c)
+        r0 = w * 0.42
+        rays = scatter_rays(c, r0=r0, r1=r0 + ray_len)
+        s.play(FadeIn(flash, scale=0.3), run_time=0.2)
+        s.play(LaggedStart(*[Create(r) for r in rays], lag_ratio=0.05), flash.animate.scale(0.7),
+               run_time=0.8)
+        # цветные лучи сливаются в белое сияние
+        s.play(*[r.animate.set_color(WHITE) for r in rays], run_time=0.6)
+        OBJ.pulse(flash, 0.06, 3.0)
+        for i, r in enumerate(rays):
+            r.add_updater(lambda m, dt, i=i: m[1].set_stroke(opacity=0.6 + 0.4 * np.sin(4 * OBJ._tick(m, dt) + i)))
+        out.add(flash, rays)
+    return out
+
+
+def t_reflect(s, p, dur):
+    """Свет и вещество. params: {"obj": "snowflake", "mode": "scatter"|"pass", "label": "..."}
+    или пара: {"left": {"obj": "ice", "mode": "pass", "label": "мөлдір"},
+               "right": {"obj": "snowflake", "mode": "scatter", "label": "ақ"}}"""
+    z, used = buddy(s, p.get("emotion", "surprised"))
+    sun = OBJ.alive("sun", OBJ.sun().scale(0.75))
+    grp = VGroup(z)
+    if p.get("left") and p.get("right"):
+        sun.move_to(UP * 6.6)
+        L, R = p["left"], p["right"]
+        a = put(obj_live(L.get("obj", "ice"), L.get("label", ""), 2.1, 52, 3.9), LEFT * 2.3 + UP * 1.6)
+        b = put(obj_live(R.get("obj", "snowflake"), R.get("label", ""), 2.1, 52, 3.9), RIGHT * 2.3 + UP * 1.6)
+        s.play(FadeIn(sun, scale=0.4), FadeIn(a.obj, scale=0.5), FadeIn(b.obj, scale=0.5), run_time=0.6)
+        used += 0.6
+        la = light_hit(s, a.obj, sun.get_center() + DOWN * 0.6, L.get("mode", "pass"), 2.0)
+        if L.get("label"):
+            s.play(FadeIn(a[1]), run_time=0.3)
+        used += 0.3 + 1.2
+        used = wait_until(s, used, dur * 0.45)
+        lb = light_hit(s, b.obj, sun.get_center() + DOWN * 0.6, R.get("mode", "scatter"), 1.6)
+        if R.get("label"):
+            s.play(FadeIn(b[1]), run_time=0.3)
+        used += 0.3 + 2.3
+        grp.add(sun, a, b, la, lb)
+    else:
+        name = p.get("obj", "snowflake")
+        o = put(obj_live(name, p.get("label", ""), 4.2, 58), UP * 2.2)
+        sun.move_to(UP * 6.5 + LEFT * 2.9)
+        s.play(FadeIn(sun, scale=0.4), FadeIn(o.obj, scale=0.5), run_time=0.6)
+        used += 0.6
+        li = light_hit(s, o.obj, sun.get_center(), p.get("mode", "scatter"), 2.6)
+        used += 2.3 if p.get("mode", "scatter") == "scatter" else 1.2
+        if p.get("label"):
+            s.play(FadeIn(o[1]), run_time=0.3)
+            used += 0.3
+        grp.add(sun, o, li)
+    return grp, used
+
+
+def t_color_mix(s, p, dur):
+    """Все цвета сливаются в белый. params: {"label": "ақ"}"""
+    z, used = buddy(s, p.get("emotion", "aha"))
+    c = UP * 3.4
+    starts = [c + 3.6 * np.array([np.cos(a), np.sin(a), 0]) for a in np.linspace(PI * 0.15, PI * 0.85, 7)]
+    starts = [st + DOWN * 0.2 for st in starts]
+    beams = VGroup(*[beam(st, c, col, 9) for st, col in zip(starts, RAINBOW)])
+    s.play(LaggedStart(*[Create(b) for b in beams], lag_ratio=0.12), run_time=1.2)
+    white = VGroup(glow(0.9, WHITE, layers=24, max_op=0.95), Circle(radius=0.5, stroke_width=0, fill_color=WHITE,
+                                                                     fill_opacity=1)).move_to(c)
+    s.play(FadeIn(white, scale=0.2), *[b.animate.set_opacity(0.35) for b in beams], run_time=0.7)
+    OBJ.pulse(white, 0.08, 3.0)
+    used += 1.9
+    e = OBJ.alive("eye", OBJ.eye().scale(1.4)).move_to(DOWN * 0.2)
+    look = DashedLine(c + DOWN * 0.7, e.get_top() + UP * 0.2, color=WHITE, stroke_width=5, dash_length=0.2)
+    grp = VGroup(z, beams, white, e, look)
+    used = wait_until(s, used, dur * 0.45)
+    s.play(FadeIn(e, scale=0.5), Create(look), run_time=0.6)
+    used += 0.6
+    if p.get("label"):
+        lb = title_text(p["label"], size=80, color=WHITE).next_to(white, RIGHT, buff=0.8)
+        s.play(FadeIn(lb, scale=1.5), run_time=0.4)
+        used += 0.4
+        grp.add(lb)
+    return grp, used
 
 
 def t_fact(s, p, dur):
@@ -228,7 +429,20 @@ def t_fact(s, p, dur):
     s.play(FadeIn(ex, scale=1.6), run_time=0.4, rate_func=rate_functions.ease_out_back)
     s.play(FadeIn(card, shift=UP * 0.4), run_time=0.5)
     bob(z, 0.06, 2.0)
-    return VGroup(ex, card, z), 1.4
+    # Ұшқын кружит вокруг карточки — кадр не стоит, пока Зерек «удивляется»
+    u = ushkyn(0.9)
+    cc, rx, ry = card.get_center(), card.width / 2 + 0.7, card.height / 2 + 0.9
+    u.t_ = 0.0
+
+    def orbit(m, dt):
+        m.t_ += dt
+        a = 1.6 * m.t_
+        m.move_to(cc + np.array([rx * np.cos(a), ry * np.sin(a), 0]))
+    orbit(u, 0)
+    u.add_updater(orbit)
+    s.add(u)
+    OBJ.pulse(ex, 0.04, 4.0)
+    return VGroup(ex, card, z, u), 1.4
 
 
 def t_outro(s, p, dur):
@@ -279,7 +493,8 @@ def t_sky_scatter(s, p, dur):
 
 
 TEMPLATES = {"hook": t_hook, "show": t_show, "compare": t_compare, "process": t_process,
-             "fact": t_fact, "outro": t_outro, "sky_scatter": t_sky_scatter}
+             "fact": t_fact, "outro": t_outro, "sky_scatter": t_sky_scatter,
+             "reflect": t_reflect, "color_mix": t_color_mix}
 
 
 class Short(Scene):
@@ -294,7 +509,9 @@ class Short(Scene):
             sub = karaoke_subtitle(sc.get("sub", ""), dur) if sc.get("sub") else VGroup()
             self.add_foreground_mobject(sub)
             fn = TEMPLATES.get(sc.get("template"), t_show)
-            grp, used = fn(self, sc.get("params", {}), dur)
+            params = dict(sc.get("params") or {})
+            params["_sub"] = sc.get("sub", "")
+            grp, used = fn(self, params, dur)
             self.wait(max(0.1, dur - used))
             # убираем всё, что появилось в сцене (кроме фона и звёзд)
             rest = [m for m in list(self.mobjects) + list(self.foreground_mobjects) if m is not bg and m is not stars]

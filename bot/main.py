@@ -3,13 +3,14 @@ import asyncio
 import datetime
 import json
 import logging
+import os
 import zoneinfo
 
 import requests
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from . import config as C, db, sheets
+from . import config as C, db, selfupdate, sheets
 from .service import Service
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
@@ -32,7 +33,19 @@ HELP = """🐆 Ғылым әлемі — команды
 
 Правка сценария — ответь (reply) на сообщение со сценарием.
 👀 Превью — посмотреть анимацию без голоса (кнопка под сценарием).
-Правка анимации — ответь текстом на превью или на готовое видео."""
+Правка анимации — ответь текстом на превью или на готовое видео.
+
+Контроль:
+после каждого превью и видео приходит проверка («🔍 Контролёр») — кнопка «🛠 Исправить по замечаниям»
+/контроль — вкл/выкл проверку глазами Claude (технические проверки всегда)
+/дорисовать — каких объектов не хватало агенту
+/копия — прислать резервную копию базы
+
+Обновление бота (можно с телефона):
+перешли боту архив обновления (.zip) от Claude → «✅ Применить»
+/версия — что сейчас стоит
+/откат — вернуть предыдущую версию
+/обновить — забрать свежий код с GitHub"""
 
 
 class TelegramUI:
@@ -98,6 +111,19 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.batch, num_arg(text, 7))
     elif cmd in ("/план", "/plan"):
         await run(svc.plan, num_arg(text, 30))
+    elif cmd in ("/контроль", "/review"):
+        svc.toggle_review()
+    elif cmd in ("/дорисовать", "/missing"):
+        svc.missing_list()
+    elif cmd in ("/копия", "/backup"):
+        await run(svc.backup)
+    elif cmd in ("/версия", "/version"):
+        ui.send("🔖 Версия: " + selfupdate.version())
+    elif cmd in ("/откат", "/rollback"):
+        ui.send("Вернуть предыдущую версию?\nСейчас: " + selfupdate.version(),
+                [[("↩️ Да, откатить", "a|rollback|0")]])
+    elif cmd in ("/обновить", "/update"):
+        await run(do_pull)
     elif cmd in ("/запись", "/rec", "/озвучка"):
         await run(lambda: _locked(svc.start_recording))
     elif cmd in ("/стоп", "/stop"):
@@ -140,6 +166,93 @@ async def on_voice(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await run(lambda: _locked(svc.on_voice, v.file_id, v.duration or 0))
 
 
+# ---------------- ОБНОВЛЕНИЕ ИЗ TELEGRAM ----------------
+UPDATE_ZIP = os.path.join(C.DATA, "update.zip")
+
+
+def busy():
+    """Не перезапускаться посреди сборки видео."""
+    return svc.renders.unfinished_tasks > 0
+
+
+async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not mine(update):
+        return
+    doc = update.message.document
+    if not (doc.file_name or "").lower().endswith(".zip"):
+        ui.send("Я принимаю файлом только архив обновления (.zip).")
+        return
+    if doc.file_size and doc.file_size > 20_000_000:
+        ui.send("Архив слишком большой (больше 20 МБ).")
+        return
+    f = await ctx.bot.get_file(doc.file_id)
+    await f.download_to_drive(UPDATE_ZIP)
+    await run(check_update, doc.file_name)
+
+
+def check_update(name):
+    ui.send(f"🔍 Проверяю обновление «{name}»…")
+    try:
+        files = selfupdate.check(UPDATE_ZIP)
+    except Exception as e:
+        ui.send(f"❌ Обновление не прошло проверку, ничего не менял.\n{e}")
+        return
+    db.kv_set("update_name", name)
+    ui.send(f"✅ Проверка пройдена. Файлов: {len(files)}\n" + "\n".join("• " + x for x in files[:15]) +
+            "\n\nПрименить? Бот перезапустится (≈15 секунд).",
+            [[("✅ Применить", "a|apply|0"), ("✖️ Не надо", "a|noapply|0")]])
+
+
+def do_apply():
+    if not os.path.exists(UPDATE_ZIP):
+        ui.send("Архив не найден — перешли его ещё раз.")
+        return
+    if busy():
+        ui.send("⏳ Сейчас собирается видео. Нажми «Применить» ещё раз, когда оно придёт.",
+                [[("✅ Применить", "a|apply|0")]])
+        return
+    try:
+        files, push, changed = selfupdate.apply(UPDATE_ZIP, db.kv_get("update_name", ""))
+    except Exception as e:
+        ui.send(f"❌ Не удалось применить, бот работает на старой версии.\n{e}")
+        return
+    os.remove(UPDATE_ZIP)
+    if not changed:
+        ui.send("ℹ️ " + push)
+        return
+    ui.send(f"♻️ Обновление применено ({len(files)} файлов). {push}\nПерезапускаюсь…")
+    selfupdate.restart_later()
+
+
+def do_rollback():
+    if busy():
+        ui.send("⏳ Сейчас собирается видео — откат после неё.")
+        return
+    try:
+        last, push = selfupdate.rollback()
+    except Exception as e:
+        ui.send(f"❌ Откат не получился: {e}")
+        return
+    ui.send(f"↩️ Отменено: «{last}». {push}\nПерезапускаюсь…")
+    selfupdate.restart_later()
+
+
+def do_pull():
+    if busy():
+        ui.send("⏳ Сейчас собирается видео — обновлюсь после неё. Повтори /обновить позже.")
+        return
+    try:
+        changed = selfupdate.pull()
+    except Exception as e:
+        ui.send(f"❌ С GitHub не обновилось: {e}")
+        return
+    if not changed:
+        ui.send("Уже последняя версия: " + selfupdate.version())
+        return
+    ui.send(f"⬇️ С GitHub пришло файлов: {len(changed)}. Перезапускаюсь…")
+    selfupdate.restart_later()
+
+
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not mine(update):
@@ -156,12 +269,29 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.revise, pid, "Напиши совсем другой вариант на ту же тему: другой крючок и объяснения.")
     elif act == "cancel":
         await run(lambda: _locked(svc.cancel, pid))
+    elif act in ("apply", "rollback", "noapply"):
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        if act == "apply":
+            await run(do_apply)
+        elif act == "rollback":
+            await run(do_rollback)
+        else:
+            ui.send("Хорошо, не применяю.")
     elif act in ("later", "noop"):
         try:
             await q.edit_message_reply_markup(reply_markup=None)   # убрать кнопки, чтобы было видно, что нажато
         except Exception:
             pass
         await run(svc.later, pid)
+    elif act == "autofix":
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await run(svc.autofix, pid)
     elif act == "preview":
         await run(svc.preview, pid)
     elif act == "rec":
@@ -182,6 +312,28 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(lambda: svc.new_project(sheets.topic_at(pid), pid))
 
 
+MENU = [("help", "Все команды"), ("shorts", "Сценарий по теме: /shorts Тема"), ("plan", "Контент-план: /plan 30"),
+        ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос для одобренных"), ("stop", "Пауза записи"),
+        ("queue", "Что в работе и готовое"), ("list", "Идеи в очереди"), ("review", "Вкл/выкл проверку Claude"),
+        ("missing", "Каких объектов не хватало"), ("version", "Версия бота"), ("update", "Обновить с GitHub"),
+        ("rollback", "Откатить обновление"), ("backup", "Резервная копия базы")]
+
+
+def setup_menu():
+    """Меню команд по кнопке «/» (удобно с телефона) и уборка старых кнопок прежнего бота."""
+    api = f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}"
+    try:
+        requests.post(f"{api}/setMyCommands", json={"commands": [{"command": c, "description": d} for c, d in MENU]},
+                      timeout=20)
+        if not db.kv_get("old_keyboard_removed"):
+            requests.post(f"{api}/sendMessage", json={"chat_id": C.TELEGRAM_CHAT_ID,
+                                                      "text": "🧹 Убрал старые кнопки прежнего бота.",
+                                                      "reply_markup": {"remove_keyboard": True}}, timeout=20)
+            db.kv_set("old_keyboard_removed", True)
+    except Exception as e:
+        log.warning("menu: %s", e)
+
+
 async def weekly(ctx: ContextTypes.DEFAULT_TYPE):
     await run(svc.weekly)
 
@@ -198,11 +350,13 @@ def main():
     svc = Service(ui)
     app = Application.builder().token(C.TELEGRAM_BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
+    app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT, on_text))
     app.add_handler(CallbackQueryHandler(on_button))
     tz = zoneinfo.ZoneInfo(C.TIMEZONE)
     app.job_queue.run_daily(weekly, time=datetime.time(9, 0, tzinfo=tz), days=(1,))  # понедельник
-    ui.send("🟢 Бот запущен на сервере. /help")
+    setup_menu()
+    ui.send(f"🟢 Бот запущен на сервере. /help\n🔖 {selfupdate.version()}")
     app.run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=False)
 
 

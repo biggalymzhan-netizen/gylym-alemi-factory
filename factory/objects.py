@@ -153,3 +153,165 @@ LIBRARY = {
 def make(name):
     f = LIBRARY.get(name, question)
     return f()
+
+
+# ---------------- «ЖИВЫЕ» ОБЪЕКТЫ ----------------
+# Каждый объект после появления делает своё характерное действие, чтобы кадр не стоял:
+# снежинка вращается, глаз моргает, облако плывёт, электроны летают по орбитам и т.д.
+
+def _tick(m, dt):
+    m.t_ = getattr(m, "t_", 0.0) + dt
+    return m.t_
+
+
+def pulse(mob, amp=0.05, speed=2.0, phase=0.0):
+    def up(m, dt):
+        k = 1 + amp * np.sin(speed * _tick(m, dt) + phase)
+        m.scale(k / getattr(m, "pk_", 1.0))
+        m.pk_ = k
+    mob.add_updater(up)
+    return mob
+
+
+def spin(mob, speed=0.4):
+    mob.add_updater(lambda m, dt: m.rotate(speed * dt))
+    return mob
+
+
+def wobble(mob, amp=0.08, speed=2.0, pivot=None):
+    """Покачивание; pivot(m) -> точка опоры (по умолчанию центр)."""
+    def up(m, dt):
+        a = amp * np.sin(speed * _tick(m, dt))
+        m.rotate(a - getattr(m, "pa_", 0.0), about_point=pivot(m) if pivot else m.get_center())
+        m.pa_ = a
+    mob.add_updater(up)
+    return mob
+
+
+def drift(mob, amp=0.25, speed=0.8):
+    def up(m, dt):
+        x = amp * np.sin(speed * _tick(m, dt))
+        m.shift(RIGHT * (x - getattr(m, "px_", 0.0)))
+        m.px_ = x
+    mob.add_updater(up)
+    return mob
+
+
+def _blink(g):
+    """Глаз моргает раз в ~2.6 с."""
+    def up(m, dt):
+        t = _tick(m, dt) % 2.6
+        f = 1.0 if t > 0.16 else max(0.08, abs(t - 0.08) / 0.08)
+        prev = getattr(m, "pf_", 1.0)
+        m.stretch(f / prev, 1)
+        m.pf_ = f
+    g.add_updater(up)
+
+
+def _atom(g):
+    orbits, electrons = g[0], g[2]
+
+    def up(m, dt):
+        t = _tick(m, dt)
+        for i, (o, e) in enumerate(zip(orbits, electrons)):
+            e.move_to(o.point_from_proportion((0.25 + 0.35 * t + i / 3) % 1))
+    electrons.add_updater(up)
+
+
+def _wave(g, freq, color):
+    def up(m, dt):
+        t = _tick(m, dt)
+        c, w = m.get_center(), m.width
+        f = FunctionGraph(lambda x: 0.55 * np.sin(freq * x * 2 - 4 * t), x_range=[-1.8, 1.8],
+                          stroke_color=color, stroke_width=10)
+        new = VGroup(f.copy().set_stroke(width=30, opacity=0.15), f)
+        new.scale_to_fit_width(w).move_to(c)
+        m.become(new)
+    g.add_updater(up)
+
+
+def _ray(g):
+    """По лучу бежит светящаяся искра."""
+    line = g[1]
+    spark = VGroup(glow(0.18, WHITE, layers=12, max_op=0.9), Dot(radius=0.07, color=WHITE))
+    spark.move_to(line.get_start())
+    g.add(spark)
+
+    def up(m, dt):
+        m.move_to(line.point_from_proportion((_tick(m, dt) * 0.7) % 1))
+    spark.add_updater(up)
+
+
+def _plant(g):
+    top = VGroup(g[0], g[1], g[2])
+    wobble(top, 0.07, 1.6, pivot=lambda m: m[0].get_start())
+
+
+def _fire(g):
+    for i, part in enumerate(g[1:]):
+        def up(m, dt, i=i):
+            k = 1 + 0.07 * np.sin(9 * _tick(m, dt) + i) + 0.03 * np.sin(23 * m.t_)
+            m.stretch(k / getattr(m, "pk_", 1.0), 1, about_edge=DOWN)
+            m.pk_ = k
+        part.add_updater(up)
+
+
+def _thermo(g):
+    merc = g[2]
+
+    def up(m, dt):
+        k = 1 + 0.35 * np.sin(1.3 * _tick(m, dt))
+        m.stretch(k / getattr(m, "pk_", 1.0), 1, about_edge=DOWN)
+        m.pk_ = k
+    merc.add_updater(up)
+
+
+def _flicker(mob, base=1.0):
+    def up(m, dt):
+        t = _tick(m, dt)
+        m.set_opacity(0.55 + 0.45 * (np.sin(13 * t) * np.sin(5 * t) > -0.3))
+    mob.add_updater(up)
+
+
+def _rainbow(g):
+    for i, arc in enumerate(g):
+        def up(m, dt, i=i):
+            m.set_stroke(opacity=0.65 + 0.35 * np.sin(3 * _tick(m, dt) - i * 0.6))
+        arc.add_updater(up)
+
+
+def _glint(mob):
+    def up(m, dt):
+        m.set_stroke(opacity=max(0.0, np.sin(2.2 * _tick(m, dt))) ** 2)
+    mob.add_updater(up)
+
+
+ALIVE = {
+    "sun": lambda g: (pulse(g[0], 0.08, 2.2), spin(g, 0.0)),
+    "earth": lambda g: pulse(g[0], 0.06, 1.5),
+    "moon": lambda g: pulse(g[0], 0.08, 1.2),
+    "cloud": lambda g: drift(g, 0.3, 0.7),
+    "drop": lambda g: wobble(g, 0.06, 2.5),
+    "snowflake": lambda g: (spin(g[1], 0.45), pulse(g[0], 0.1, 2.5)),
+    "atom": _atom,
+    "lightning": lambda g: _flicker(g[1]),
+    "plant": _plant,
+    "star": lambda g: (spin(g[1], 0.3), pulse(g, 0.06, 3.0)),
+    "magnet": lambda g: wobble(g, 0.04, 3.0),
+    "wave_long": lambda g: _wave(g, 1.2, CORAL),
+    "wave_short": lambda g: _wave(g, 4.0, BLUE),
+    "thermometer": _thermo,
+    "eye": _blink,
+    "light_ray": _ray,
+    "rainbow": _rainbow,
+    "ice": lambda g: (_glint(g[2]), pulse(g[0], 0.08, 1.8)),
+    "fire": _fire,
+    "question": lambda g: wobble(g, 0.12, 2.2),
+}
+
+
+def alive(name, g):
+    f = ALIVE.get(name)
+    if f:
+        f(g)
+    return g

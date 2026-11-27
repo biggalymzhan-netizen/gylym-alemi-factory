@@ -1,0 +1,190 @@
+"""Контролёр видео: автоматическая проверка превью и готовых роликов.
+
+1) Технические проверки (без ИИ, бесплатно): статичные куски, белые/пустые экраны, длина, громкость.
+2) Взгляд «режиссёра»: раскадровка (кадр в секунду) + сценарий → Claude смотрит картинку и
+   возвращает замечания со ссылкой на сцену и готовой формулировкой правки.
+"""
+import base64
+import json
+import os
+import subprocess
+import tempfile
+
+import numpy as np
+
+from . import agent
+
+W, H = 90, 160           # маленькие кадры для подсчётов
+
+
+def _frames(video, fps=4):
+    raw = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", video, "-vf", f"fps={fps},scale={W}:{H},format=gray",
+                          "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+    return np.frombuffer(raw, np.uint8).reshape(-1, H, W).astype(np.float32)
+
+
+def duration(video):
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                   "-of", "csv=p=0", video]).decode().strip()
+    return float(out or 0)
+
+
+def scene_starts(job):
+    """Секунда начала каждой сцены (по длительностям из задания + ~0.35 с на переход)."""
+    t, out = 0.0, []
+    for sc in job.get("scenes", []):
+        out.append(t)
+        t += float(sc.get("dur", 3)) + 0.35
+    return out
+
+
+def scene_at(starts, sec):
+    n = 0
+    for i, st in enumerate(starts):
+        if sec >= st:
+            n = i
+    return n + 1
+
+
+def tech_checks(video, job=None, fps=4):
+    """Список замечаний [(сцена|None, текст)]."""
+    issues = []
+    f = _frames(video, fps)
+    starts = scene_starts(job or {})
+    if len(f) < 2:
+        return [(None, "Видео пустое или не читается.")]
+    # верхние 2/3 кадра — зона картинки (без субтитров)
+    pic = f[:, : int(H * 0.68), :]
+    diff = np.abs(np.diff(pic, axis=0)).mean(axis=(1, 2))
+    # покачивание и мерцание звёзд дают ~0.5–1.9; живые объекты/анимация — от ~2.5
+    per_sec = np.array([diff[i:i + fps].mean() for i in range(0, len(diff), fps)])
+    still = np.repeat(per_sec < 2.0, fps)[: len(diff)]
+    run = 0
+    for i, s in enumerate(list(still) + [False]):
+        if s:
+            run += 1
+        else:
+            if run / fps >= 4.0:
+                a, b = (i - run) / fps, i / fps
+                issues.append((scene_at(starts, a), f"картинка почти не двигается {a:.0f}–{b:.0f} с ({b - a:.0f} с)"))
+            run = 0
+    bright = f.mean(axis=(1, 2))
+    hot = np.where(bright > 170)[0]
+    if len(hot) / fps >= 0.3:
+        issues.append((scene_at(starts, hot[0] / fps),
+                       f"почти белый экран ≈{len(hot) / fps:.1f} с (с {hot[0] / fps:.0f}-й секунды) — режет глаз"))
+    dark_empty = np.where(pic.std(axis=(1, 2)) < 6)[0]
+    if len(dark_empty) / fps >= 1.5:
+        issues.append((scene_at(starts, dark_empty[0] / fps),
+                       f"пустой кадр ≈{len(dark_empty) / fps:.1f} с (с {dark_empty[0] / fps:.0f}-й секунды)"))
+    d = duration(video)
+    if d > 59:
+        issues.append((None, f"длина {d:.0f} с — больше 59 с, YouTube не засчитает как Shorts"))
+    elif d < 15:
+        issues.append((None, f"длина всего {d:.0f} с — маловато для объяснения"))
+    return issues
+
+
+def loudness(path):
+    """(средняя, пиковая) громкость в дБ или (None, None)."""
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-i", path, "-af", "volumedetect", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    mean = peak = None
+    for line in r.stderr.splitlines():
+        if "mean_volume" in line:
+            mean = float(line.split(":")[1].split()[0])
+        if "max_volume" in line:
+            peak = float(line.split(":")[1].split()[0])
+    return mean, peak
+
+
+def voice_take_check(path):
+    """Короткая проверка дубля сразу после записи. Возвращает текст замечания или ''."""
+    mean, peak = loudness(path)
+    if mean is None:
+        return ""
+    if mean < -38:
+        return "тихо — говори ближе к телефону"
+    if peak is not None and peak > -0.3:
+        return "перегруз (хрипит) — чуть дальше от телефона"
+    return ""
+
+
+def contact_sheet(video, out_png, fps=1, cols=8, width=270):
+    n = max(1, int(duration(video) * fps))
+    rows = (n + cols - 1) // cols
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", video, "-vf",
+                    f"fps={fps},scale={width}:-1,drawtext=text='%{{eif\\:t\\:d}}':x=8:y=8:fontsize=22:"
+                    f"fontcolor=white:box=1:boxcolor=black@0.6,tile={cols}x{rows}",
+                    "-frames:v", "1", out_png], check=True)
+    return out_png
+
+
+REVIEW_SYSTEM = """Ты — строгий режиссёр детского научного YouTube Shorts-канала «Ғылым әлемі» (казахский язык, дети 8–12 лет).
+Тебе дают раскадровку ролика (кадр каждую секунду, номер секунды в углу), сценарий по сценам и технические замечания.
+Проверь как зритель-ребёнок и как редактор:
+- понятна ли картинка без звука: показывает ли она то, о чём говорится в фразе (не противоречит ли — например радуга, когда речь о смешении цветов в белый);
+- нет ли статики, мелких или обрезанных объектов, налезания объектов/подписей на субтитры или на Зерека, пустых кадров, слишком яркой вспышки;
+- одна ли идея на сцену, не перегружен ли кадр текстом;
+- темп: не висит ли одна картинка слишком долго.
+Возможности правки (только этими средствами!): шаблоны hook, show, compare, process, fact, outro, sky_scatter, reflect, color_mix;
+объекты из библиотеки; подписи; эмоции Зерека; переходы zoom/slide/flash/spark. Если нужного объекта нет — так и напиши.
+Ответ — ТОЛЬКО JSON без markdown:
+{"verdict": "ok" или "fix", "summary": "1 предложение по-русски",
+ "issues": [{"scene": номер сцены, "problem": "что не так, по-русски, коротко", "fix": "конкретная правка для сценариста по-русски"}]}
+Не придирайся к мелочам; максимум 5 самых важных замечаний. Если всё хорошо — verdict "ok" и пустой список."""
+
+
+def ai_review(video, script, tech):
+    with tempfile.TemporaryDirectory() as tmp:
+        png = contact_sheet(video, os.path.join(tmp, "sheet.png"))
+        b64 = base64.b64encode(open(png, "rb").read()).decode()
+    scenes = "\n".join(f"{i + 1}. [{sc['template']}] {json.dumps(sc.get('params', {}), ensure_ascii=False)} — «{sc['voice']}»"
+                       for i, sc in enumerate(script["scenes"]))
+    tech_txt = "\n".join(f"- сцена {s}: {t}" if s else f"- {t}" for s, t in tech) or "нет"
+    content = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+        {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
+    ]
+    text = agent.call_claude([{"role": "user", "content": content}], system=REVIEW_SYSTEM, max_tokens=1500)
+    a, b = text.find("{"), text.rfind("}")
+    return json.loads(text[a:b + 1])
+
+
+def review(video, script, job=None, use_ai=True):
+    """Полная проверка. Возвращает dict: verdict, summary, issues[{scene, problem, fix}]."""
+    tech = tech_checks(video, job)
+    res = {"verdict": "ok", "summary": "", "issues": []}
+    if use_ai:
+        try:
+            res = ai_review(video, script, tech)
+        except Exception as e:
+            res = {"verdict": "fix" if tech else "ok", "summary": f"(ИИ-проверка не сработала: {e})", "issues": []}
+    # технические замечания всегда показываем, даже если ИИ их не упомянул
+    have = {(i.get("scene"), i.get("problem")) for i in res.get("issues", [])}
+    for s, t in tech:
+        if (s, t) not in have:
+            res.setdefault("issues", []).append({"scene": s, "problem": t, "fix": ""})
+    if res.get("issues"):
+        res["verdict"] = "fix"
+    return res
+
+
+def format_review(pid, res, kind):
+    head = "👀 превью" if kind == "preview" else "🎬 видео"
+    if res.get("verdict") == "ok" and not res.get("issues"):
+        return f"🔍 Контролёр: {head} #{pid} — замечаний нет. {res.get('summary', '')}".strip()
+    lines = [f"🔍 Контролёр: {head} #{pid}. {res.get('summary', '')}".strip()]
+    for it in res.get("issues", [])[:7]:
+        sc = f"сцена {it['scene']}: " if it.get("scene") else ""
+        lines.append(f"• {sc}{it.get('problem', '')}" + (f"\n   → {it['fix']}" if it.get("fix") else ""))
+    return "\n".join(lines)
+
+
+def fix_request(res):
+    """Текст правки для агента из замечаний контролёра."""
+    parts = []
+    for it in res.get("issues", []):
+        sc = f"Сцена {it['scene']}: " if it.get("scene") else ""
+        parts.append(sc + (it.get("fix") or it.get("problem", "")))
+    return "Исправь по замечаниям контролёра: " + " ".join(parts)

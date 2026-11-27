@@ -12,6 +12,21 @@ say() { echo -e "\n\033[1;36m▶ $*\033[0m"; }
 [ "$(id -u)" = "0" ] || { echo "Запусти под root"; exit 1; }
 [ -z "${NO_TTY:-}" ] && exec < /dev/tty   # чтобы вопросы работали даже при запуске через curl | bash
 
+say "0/7 Проверка сети…"
+# На некоторых VPS IPv6 подвисает — предпочитаем IPv4
+grep -q '^precedence ::ffff:0:0/96' /etc/gai.conf 2>/dev/null || echo 'precedence ::ffff:0:0/96 100' >> /etc/gai.conf
+echo 'Acquire::ForceIPv4 "true";' > /etc/apt/apt.conf.d/99ipv4
+# «Большие пакеты зависают» (так было на Hoster.kz): если файл ~300 КБ не качается за 20 с — MTU 1400 навсегда
+IFACE="$(ip route show default | awk '{print $5; exit}')"
+TEST_URL="https://raw.githubusercontent.com/biggalymzhan-netizen/gylym-alemi-factory/main/assets/fonts/Nunito.ttf"
+if [ -n "$IFACE" ] && ! curl -4 -fsS --max-time 20 -o /dev/null "$TEST_URL"; then
+  echo "  Сеть подвисает на больших пакетах — ставлю MTU 1400 для $IFACE"
+  ip link set dev "$IFACE" mtu 1400
+  printf '[Unit]\nAfter=network-online.target\nWants=network-online.target\nBefore=gylym-bot.service\n[Service]\nType=oneshot\nExecStart=/usr/sbin/ip link set dev %s mtu 1400\n[Install]\nWantedBy=multi-user.target\n' "$IFACE" \
+    > /etc/systemd/system/mtu1400.service
+  systemctl enable mtu1400 > /dev/null 2>&1 || true
+fi
+
 say "1/7 Системные пакеты (3–5 минут)…"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
