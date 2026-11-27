@@ -194,8 +194,13 @@ def core_of(o):
     return VGroup(*parts) if parts else o
 
 
-def obj_live(name, label, height, size=56, max_w=7.0):
-    """Объект нужной высоты (без учёта свечения) + подпись + невидимая рамка для раскладки."""
+SIZES = {"tiny": 0.4, "small": 0.6, "normal": 1.0, "big": 1.3}
+
+
+def obj_live(name, label, height, size=56, max_w=7.0, scale="normal"):
+    """Объект нужной высоты (без учёта свечения) + подпись + невидимая рамка для раскладки.
+    scale: tiny / small / normal / big — во сколько раз меньше/больше обычного."""
+    height *= SIZES.get(scale or "normal", 1.0)
     o = OBJ.make(name)
     c = core_of(o)
     k = height / max(c.height, 0.01)
@@ -247,7 +252,10 @@ def t_show(s, p, dur):
     labels += [""] * (len(names) - len(labels))
     n = len(names)
     h = {1: 4.6, 2: 3.2, 3: 2.3}[n]
-    items = place([obj_live(nm, lb, h) for nm, lb in zip(names, labels)], UP * CONTENT_Y, CONTENT_H)
+    sizes = (p.get("sizes") or [])[:n]
+    sizes += ["normal"] * (n - len(sizes))
+    items = place([obj_live(nm, lb, h, scale=sz) for nm, lb, sz in zip(names, labels, sizes)],
+                  UP * CONTENT_Y, CONTENT_H)
     col = VGroup(*items)
     z, used = buddy(s, p.get("emotion", "happy"))
     times = cue_times(p.get("_sub", ""), labels, dur, n)
@@ -262,8 +270,8 @@ def t_show(s, p, dur):
 
 def t_compare(s, p, dur):
     L, R = p.get("left", {}), p.get("right", {})
-    a = put(obj_live(L.get("obj", "question"), L.get("label", ""), 2.3, 50, 3.9), LEFT * 2.2 + UP * 2.8)
-    b = put(obj_live(R.get("obj", "question"), R.get("label", ""), 2.3, 50, 3.9), RIGHT * 2.2 + UP * 2.8)
+    a = put(obj_live(L.get("obj", "question"), L.get("label", ""), 2.3, 50, 3.9, L.get("size")), LEFT * 2.2 + UP * 2.8)
+    b = put(obj_live(R.get("obj", "question"), R.get("label", ""), 2.3, 50, 3.9, R.get("size")), RIGHT * 2.2 + UP * 2.8)
     vs = Text("vs", font=FONT, weight=BOLD, font_size=72, color=SUN).move_to(UP * 5.6)
     z, used = buddy(s, p.get("emotion", "thinking"))
     s.play(FadeIn(a, shift=RIGHT * 1.0), FadeIn(vs, scale=2), run_time=0.6, rate_func=smooth)
@@ -280,7 +288,8 @@ def t_compare(s, p, dur):
 def t_process(s, p, dur):
     steps = p.get("steps", [])[:3]
     labels = [st.get("label", "") for st in steps]
-    items = place([obj_live(st.get("obj", "question"), st.get("label", ""), 2.0, 50) for st in steps],
+    items = place([obj_live(st.get("obj", "question"), st.get("label", ""), 2.0, 50, scale=st.get("size"))
+                   for st in steps],
                   UP * CONTENT_Y, CONTENT_H, buff=1.4)
     arrows = []
     for a_, b_ in zip(items, items[1:]):
@@ -323,8 +332,25 @@ def scatter_rays(center, n=14, r0=0.9, r1=3.4, seed=2, white=False):
     return rays
 
 
-def light_hit(s, obj, sun_pt, mode, ray_len=3.4):
-    """Луч от солнца к объекту; mode='scatter' — разлетается во все стороны, 'pass' — проходит насквозь."""
+def particles_in(obj, name, n=5, seed=4):
+    """Мелкие частицы внутри предмета (например капли в облаке) — на них и рассеивается свет."""
+    core = core_of(obj)
+    c, w, h = core.get_center(), core.width, core.height
+    rnd = random.Random(seed)
+    pts = VGroup()
+    for i in range(n):
+        a = i * TAU / n + rnd.uniform(-0.3, 0.3)
+        r = rnd.uniform(0.15, 0.3)
+        m = OBJ.make(name)
+        m.scale(min(w, h) * 0.2 / max(core_of(m).height, 0.01))
+        m.move_to(c + np.array([np.cos(a) * w * r, np.sin(a) * h * r, 0]))
+        pts.add(m)
+    return pts
+
+
+def light_hit(s, obj, sun_pt, mode, ray_len=3.4, inside=None):
+    """Луч от солнца к объекту; mode='scatter' — разлетается во все стороны, 'pass' — проходит насквозь.
+    inside — название мелких частиц внутри (например drop в cloud): свет рассеивается на каждой."""
     core = core_of(obj)
     c, w = core.get_center(), core.width
     d = (c - sun_pt) / np.linalg.norm(c - sun_pt)
@@ -340,6 +366,13 @@ def light_hit(s, obj, sun_pt, mode, ray_len=3.4):
         flash = glow(w * 0.16, WHITE, layers=20, max_op=0.55, spread=0.9).move_to(c)
         r0 = w * 0.42
         rays = scatter_rays(c, r0=r0, r1=r0 + ray_len, white=True)   # белый свет разлетается белым
+        if inside in OBJ.LIBRARY:
+            pts = particles_in(obj, inside)
+            s.play(LaggedStart(*[FadeIn(pp, scale=0.3) for pp in pts], lag_ratio=0.15), run_time=0.6)
+            mini = VGroup(*[scatter_rays(pp.get_center(), n=6, r0=0.15, r1=0.75, seed=k, white=True)
+                            for k, pp in enumerate(pts)]).set_color(GLOW)   # голубые — видно на белом облаке
+            s.play(LaggedStart(*[Create(r) for g in mini for r in g], lag_ratio=0.02), run_time=0.6)
+            out.add(pts, mini)
         s.play(FadeIn(flash, scale=0.3), run_time=0.2)
         s.play(LaggedStart(*[Create(r) for r in rays], lag_ratio=0.05), flash.animate.scale(0.7),
                run_time=0.8)
@@ -376,13 +409,13 @@ def t_reflect(s, p, dur):
         grp.add(sun, a, b, la, lb)
     else:
         name = p.get("obj", "snowflake")
-        o = put(obj_live(name, "", 3.8), UP * 2.6)
+        o = put(obj_live(name, "", 3.8, scale=p.get("size")), UP * 2.6)
         sun.move_to(UP * 6.6 + LEFT * 2.9)
         lab = label_text(p["label"], size=60, max_w=4.2).move_to(UP * 6.6 + RIGHT * 1.8) if p.get("label") else None
         s.play(FadeIn(sun, scale=0.4), FadeIn(o.obj, scale=0.5), run_time=0.6)
         used += 0.6
-        li = light_hit(s, o.obj, sun.get_center(), p.get("mode", "scatter"), 2.6)
-        used += 1.7 if p.get("mode", "scatter") == "scatter" else 1.2
+        li = light_hit(s, o.obj, sun.get_center(), p.get("mode", "scatter"), 2.6, p.get("inside"))
+        used += (1.7 if p.get("mode", "scatter") == "scatter" else 1.2) + (1.2 if p.get("inside") else 0)
         if lab is not None:
             s.play(FadeIn(lab, scale=1.3), run_time=0.3)
             used += 0.3
@@ -429,7 +462,7 @@ def t_fact(s, p, dur):
         p["obj"] = p["objects"][0]
     if p.get("obj") in OBJ.LIBRARY:
         z = zerek(p.get("emotion", "surprised"), 3.2).move_to(DOWN * 1.0 + RIGHT * 1.7)
-        obj = put(obj_live(p["obj"], "", 2.4), DOWN * 0.6 + LEFT * 2.0)
+        obj = put(obj_live(p["obj"], "", 2.4, scale=p.get("size")), DOWN * 0.6 + LEFT * 2.0)
     else:
         z = zerek(p.get("emotion", "surprised"), 3.8).move_to(DOWN * 0.8)
     s.play(FadeIn(z, scale=0.6, shift=UP), *([FadeIn(obj, scale=0.4)] if obj else []), run_time=0.5,
