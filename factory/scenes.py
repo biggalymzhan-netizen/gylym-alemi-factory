@@ -369,10 +369,24 @@ def light_hit(s, obj, sun_pt, mode, ray_len=3.4, inside=None):
         if inside in OBJ.LIBRARY:
             pts = particles_in(obj, inside)
             s.play(LaggedStart(*[FadeIn(pp, scale=0.3) for pp in pts], lag_ratio=0.15), run_time=0.6)
-            mini = VGroup(*[scatter_rays(pp.get_center(), n=6, r0=0.15, r1=0.75, seed=k, white=True)
-                            for k, pp in enumerate(pts)]).set_color(GLOW)   # голубые — видно на белом облаке
-            s.play(LaggedStart(*[Create(r) for g in mini for r in g], lag_ratio=0.02), run_time=0.6)
-            out.add(pts, mini)
+            # от каждой капли отлетают 3 светящиеся искорки (форма капли остаётся каплей — не «звёздочка»)
+            rnd = random.Random(11)
+            sparks, moves = VGroup(), []
+            for k, pp in enumerate(pts):
+                pc = pp.get_center()
+                for j in range(3):
+                    a = rnd.uniform(0, TAU)
+                    d = np.array([np.cos(a), np.sin(a), 0])
+                    sp = VGroup(glow(0.16, GLOW, layers=8, max_op=0.9), Dot(radius=0.07, color=GLOW))  # голубые — видно на белом
+                    sp.move_to(pc + d * pp.height * 0.6)
+                    sparks.add(sp)
+                    moves.append(sp.animate(rate_func=rate_functions.ease_out_sine).move_to(
+                        pc + d * rnd.uniform(1.8, 2.6)).set_opacity(0))
+            s.add(sparks)
+            s.play(*[pp.animate.scale(1.25) for pp in pts], run_time=0.15)
+            s.play(*moves, *[pp.animate.scale(0.8) for pp in pts], run_time=0.9)
+            s.remove(sparks)
+            out.add(pts)
         s.play(FadeIn(flash, scale=0.3), run_time=0.2)
         s.play(LaggedStart(*[Create(r) for r in rays], lag_ratio=0.05), flash.animate.scale(0.7),
                run_time=0.8)
@@ -451,6 +465,88 @@ def t_color_mix(s, p, dur):
     return grp, used
 
 
+# ---------- лупа: мелкое внутри большого ----------
+def magnifier(R=1.35):
+    ring = Circle(radius=R, stroke_color="#DDE6F2", stroke_width=16)
+    rim = Circle(radius=R + 0.1, stroke_color="#8FA3BF", stroke_width=5)
+    glass = Circle(radius=R, stroke_width=0, fill_color=GLOW, fill_opacity=0.12)
+    glint = Arc(radius=R * 0.72, start_angle=PI * 0.55, angle=PI * 0.35, stroke_color=WHITE,
+                stroke_width=8, stroke_opacity=0.7)
+    handle = RoundedRectangle(corner_radius=0.16, width=0.42, height=1.9, stroke_width=0,
+                              fill_color="#B07A45", fill_opacity=1)
+    handle.rotate(PI / 4).move_to(np.array([1, -1, 0]) / np.sqrt(2) * (R + 1.05))
+    neck = Rectangle(width=0.5, height=0.35, stroke_width=0, fill_color="#8FA3BF", fill_opacity=1)
+    neck.rotate(PI / 4).move_to(np.array([1, -1, 0]) / np.sqrt(2) * (R + 0.2))
+    g = VGroup(glass, handle, neck, rim, ring, glint)
+    g.lens_r = R
+    return g
+
+
+def fill_color_of(o, default=SNOW):
+    for m in core_of(o).get_family():
+        if isinstance(m, VMobject) and len(m.points) and m.get_fill_opacity() > 0.5:
+            return m.get_fill_color()
+    return default
+
+
+def t_magnify(s, p, dur):
+    """Лупа: большой предмет (облако) с крошечными частицами (каплями) внутри; лупа наезжает,
+    и в линзе частицы видны крупно. params: {"obj": "cloud", "inside": "drop", "label": "тамшы"}"""
+    name = p.get("obj") if p.get("obj") in OBJ.LIBRARY else "cloud"
+    inner = p.get("inside") if p.get("inside") in OBJ.LIBRARY else "drop"
+    z, used = buddy(s, p.get("emotion", "surprised"))
+    o = put(obj_live(name, "", 4.2, scale=p.get("size")), UP * 3.0)
+    core = core_of(o.obj)
+    c, w, h = core.get_center(), core.width, core.height
+    R, K = 1.35, 4.0                                 # радиус линзы и увеличение
+    tiny_h = min(w, h) * 0.05                        # «очень мелкие» — едва видны
+    rest = c + RIGHT * w * 0.08 + DOWN * h * 0.02    # куда встанет линза
+    rnd = random.Random(7)
+
+    def tiny_at(pt):
+        m = OBJ.make(inner)
+        m.scale(tiny_h / max(core_of(m).height, 0.01)).move_to(pt)
+        return m
+    # фон из крошечных частиц по всему предмету + 5 частиц прямо под линзой (их и увеличим)
+    field = VGroup(*[tiny_at(c + np.array([rnd.uniform(-0.36, 0.36) * w, rnd.uniform(-0.28, 0.28) * h, 0]))
+                     for _ in range(22)])
+    pattern = [(-0.17, 0.1), (0.12, 0.17), (0.0, -0.05), (-0.12, -0.18), (0.18, -0.12)]
+    under = VGroup(*[tiny_at(rest + np.array([dx, dy, 0])) for dx, dy in pattern])
+    s.play(FadeIn(o.obj, scale=0.6), run_time=0.6)
+    s.play(FadeIn(field), FadeIn(under), run_time=0.4)
+    used += 1.0
+    for i, f in enumerate(field):          # крошечные капли чуть мерцают — кадр живой, пока лупа не приехала
+        f.add_updater(lambda m, dt, i=i: m.set_opacity(0.55 + 0.45 * np.sin(3 * OBJ._tick(m, dt) + i)))
+    # лупа появляется, когда в речи звучит подпись (например «тамшы»), иначе к трети фразы
+    t = cue_times(p.get("_sub", ""), ["", p.get("label", "")], dur, 2)[1]
+    used = wait_until(s, used, min(max(t - 0.9, used), dur * 0.45))
+    mg = magnifier(R).move_to(rest + RIGHT * 5.5 + UP * 2.5)      # заезжает справа сверху — мимо Зерека
+    s.play(mg.animate(path_arc=0.5).move_to(rest), run_time=0.9, rate_func=rate_functions.ease_out_cubic)
+    used += 0.9
+    # «внутри линзы» — фон цвета предмета закрывает мелочь, частицы вырастают в K раз
+    disc = Circle(radius=R - 0.05, stroke_width=0, fill_color=fill_color_of(o.obj), fill_opacity=1).move_to(rest)
+    big = VGroup(*[tiny_at(rest + np.array([dx, dy, 0]) * K).scale(K) for dx, dy in pattern])
+    grow = [Transform(u.copy(), b) for u, b in zip(under, big)]
+    s.add(disc, mg)
+    s.bring_to_front(mg)
+    s.play(FadeIn(disc), run_time=0.15)
+    s.play(*grow, run_time=0.8, rate_func=rate_functions.ease_out_back)
+    s.remove(*[g.mobject for g in grow])
+    s.add(big)
+    s.bring_to_front(mg)
+    used += 0.95
+    for i, b in enumerate(big):
+        bob(b, 0.04, 2.0, i)
+    OBJ.drift(VGroup(disc, big, mg), 0.15, 0.9)     # лупа чуть «ведёт» по облаку
+    grp = VGroup(o, field, under, disc, big, mg, z)
+    if p.get("label"):
+        lb = label_text(p["label"], size=60, max_w=4.0).next_to(core, DOWN, buff=0.35)   # под облаком, на тёмном
+        s.play(FadeIn(lb, scale=1.3), run_time=0.3)
+        used += 0.3
+        grp.add(lb)
+    return grp, used
+
+
 def t_fact(s, p, dur):
     ex = title_text(p.get("exclaim", "Ойпырмай!"), size=90, color=SUN).move_to(UP * 6.2)
     card_t = wrap_text(p.get("text", ""), 20, 54, max_w=7.2)
@@ -472,9 +568,10 @@ def t_fact(s, p, dur):
     s.play(FadeIn(ex, scale=1.6), run_time=0.4, rate_func=rate_functions.ease_out_back)
     s.play(FadeIn(card, shift=UP * 0.4), run_time=0.5)
     bob(z, 0.06, 2.0)
-    # Ұшқын кружит вокруг карточки — кадр не стоит, пока Зерек «удивляется»
-    u = ushkyn(0.9)
-    cc, rx, ry = card.get_center(), card.width / 2 + 0.7, card.height / 2 + 0.9
+    # Ұшқын кружит над головой удивлённого Зерека (как нимб) — не заходит на плашку с текстом
+    u = ushkyn(0.8)
+    cc = z.get_top() + DOWN * z.height * 0.12
+    rx, ry = z.width * 0.55, 0.35
     u.t_ = 0.0
 
     def orbit(m, dt):
@@ -544,7 +641,7 @@ def t_sky_scatter(s, p, dur):
 
 TEMPLATES = {"hook": t_hook, "show": t_show, "compare": t_compare, "process": t_process,
              "fact": t_fact, "outro": t_outro, "sky_scatter": t_sky_scatter,
-             "reflect": t_reflect, "color_mix": t_color_mix}
+             "reflect": t_reflect, "color_mix": t_color_mix, "magnify": t_magnify}
 
 
 class Short(Scene):

@@ -4,13 +4,13 @@ import re
 import requests
 from . import config as C
 
-TEMPLATES = ["hook", "show", "compare", "process", "fact", "outro", "sky_scatter", "reflect", "color_mix"]
+TEMPLATES = ["hook", "show", "compare", "process", "fact", "outro", "sky_scatter", "reflect", "color_mix", "magnify"]
 OBJECTS = ["sun", "earth", "moon", "cloud", "drop", "snowflake", "atom", "lightning", "plant", "star",
            "magnet", "wave_long", "wave_short", "thermometer", "eye", "light_ray", "rainbow", "ice", "fire", "question"]
 EMOTIONS = ["happy", "surprised", "thinking", "aha", "laugh"]
 TEMPLATE_RU = {"hook": "Вопрос", "show": "Показ", "compare": "Сравнение", "process": "Процесс",
                "fact": "Ойпырмай!", "outro": "Финал", "sky_scatter": "Рассеяние света",
-               "reflect": "Свет и вещество", "color_mix": "Цвета → белый"}
+               "reflect": "Свет и вещество", "color_mix": "Цвета → белый", "magnify": "Лупа"}
 
 SYSTEM = f"""Ты — сценарист детского научного YouTube-канала «Ғылым әлемі» на казахском языке.
 Аудитория: дети 8–12 лет. Ведущий — Зерек, детёныш снежного барса в тюбетейке. Помощник — Ұшқын, светящаяся искорка.
@@ -37,6 +37,8 @@ SYSTEM = f"""Ты — сценарист детского научного YouTu
   Сравнение двух: {{"left": {{"obj": "ice", "mode": "pass", "label": "..."}}, "right": {{"obj": "snowflake", "mode": "scatter", "label": "..."}}}}.
   Для тем: почему снег/облака/молоко/пена белые, почему лёд/вода/стекло прозрачные, блеск, отражение.
 - color_mix: {{"label": "ақ"}} — все цвета радуги сливаются в белый свет и попадают в глаз. Когда речь о том, что белый — смесь всех цветов.
+- magnify: {{"obj": "cloud", "inside": "drop", "label": "тамшы", "emotion": "surprised"}} — ЛУПА: большой предмет, внутри едва видны крошечные частицы; на слове из label наезжает лупа, и в линзе частицы видны крупно. Для «оно состоит из очень мелких…»: облако из капель, снег из кристаллов (obj snowflake/ice, inside snowflake), вещество из атомов (inside atom).
+ПАРАМЕТРЫ — ТОЛЬКО ПЕРЕЧИСЛЕННЫЕ ВЫШЕ. Не придумывай своих полей: завод их не понимает и молча пропустит.
 
 ОБЪЕКТЫ (только эти!): {", ".join(OBJECTS)}.
 Объект должен честно иллюстрировать сказанное (например, не используй fire для заката, не используй rainbow, если речь о смешении цветов в белый). Если подходящего нет — "question" или шаблон без объектов.
@@ -74,6 +76,15 @@ def _json_block(text):
     return json.loads(text[a:b + 1])
 
 
+KNOWN_PARAMS = {
+    "hook": {"title", "emotion"}, "show": {"objects", "labels", "sizes", "emotion", "title"},
+    "compare": {"title", "left", "right", "emotion"}, "process": {"steps", "emotion"},
+    "fact": {"exclaim", "text", "emotion", "obj", "objects", "size"}, "outro": {"text", "emotion"},
+    "sky_scatter": set(), "reflect": {"obj", "mode", "label", "inside", "size", "left", "right", "emotion"},
+    "color_mix": {"label", "emotion"}, "magnify": {"obj", "inside", "label", "emotion", "size"},
+}
+
+
 def parse_script(text):
     s = _json_block(text)
     if not s.get("scenes"):
@@ -91,8 +102,14 @@ def parse_script(text):
                 p[side]["obj"] = fix(p[side].get("obj"))
         for st in p.get("steps", []) or []:
             st["obj"] = fix(st.get("obj"))
+        for k in ("obj", "inside"):
+            if p.get(k) is not None:
+                p[k] = fix(p[k])
         if p.get("emotion") and p["emotion"] not in EMOTIONS:
             p.pop("emotion")
+        for k in [k for k in p if k not in KNOWN_PARAMS.get(sc["template"], set())]:
+            p.pop(k)       # выдуманный параметр — убираем и запоминаем как пожелание к заводу
+            s.setdefault("missing", []).append(f"параметр «{k}» для сцены {sc['template']}")
         sc["voice"] = str(sc.get("voice", "")).strip()
     return s
 
