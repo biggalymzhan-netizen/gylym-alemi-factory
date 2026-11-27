@@ -132,7 +132,8 @@ REVIEW_SYSTEM = """Ты — строгий режиссёр детского н�
 Ответ — ТОЛЬКО JSON без markdown:
 {"verdict": "ok" или "fix", "summary": "1 предложение по-русски",
  "issues": [{"scene": номер сцены, "problem": "что не так, по-русски, коротко", "fix": "конкретная правка для сценариста по-русски"}]}
-Не придирайся к мелочам; максимум 5 самых важных замечаний. Если всё хорошо — verdict "ok" и пустой список."""
+Не придирайся к мелочам; максимум 5 самых важных замечаний. Если всё хорошо — verdict "ok" и пустой список.
+ВАЖНО для JSON: внутри текста НЕ используй двойные кавычки " — для цитат только «ёлочки». Ответ должен быть валидным JSON."""
 
 
 def ai_review(video, script, tech):
@@ -146,9 +147,27 @@ def ai_review(video, script, tech):
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
         {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
     ]
-    text = agent.call_claude([{"role": "user", "content": content}], system=REVIEW_SYSTEM, max_tokens=1500)
+    msgs = [{"role": "user", "content": content}]
+    text = agent.call_claude(msgs, system=REVIEW_SYSTEM, max_tokens=3000)
+    try:
+        return _parse_json(text)
+    except ValueError as e:
+        # вторая попытка: попросить тот же ответ, но корректным JSON (картинку заново не смотрит)
+        msgs += [{"role": "assistant", "content": text},
+                 {"role": "user", "content": f"Это невалидный JSON ({e}). Повтори тот же ответ строго валидным JSON, "
+                                             "цитаты внутри текста — только «ёлочками»."}]
+        return _parse_json(agent.call_claude(msgs, system=REVIEW_SYSTEM, max_tokens=3000))
+
+
+def _parse_json(text):
     a, b = text.find("{"), text.rfind("}")
-    return json.loads(text[a:b + 1])
+    if a < 0 or b <= a:
+        raise ValueError("нет JSON в ответе")
+    raw = text[a:b + 1]
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{e.msg}, символ {e.pos}") from None
 
 
 def review(video, script, job=None, use_ai=True):
