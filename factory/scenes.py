@@ -425,6 +425,8 @@ def t_fact(s, p, dur):
                                    stroke_color=GLOW, stroke_width=4, fill_color=BG_BOT, fill_opacity=0.9), card_t)
     card.move_to(UP * 3.3)
     obj = None
+    if not p.get("obj") and p.get("objects"):          # агент иногда пишет objects вместо obj — понимаем оба
+        p["obj"] = p["objects"][0]
     if p.get("obj") in OBJ.LIBRARY:
         z = zerek(p.get("emotion", "surprised"), 3.2).move_to(DOWN * 1.0 + RIGHT * 1.7)
         obj = put(obj_live(p["obj"], "", 2.4), DOWN * 0.6 + LEFT * 2.0)
