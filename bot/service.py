@@ -428,10 +428,17 @@ class Service:
         except Exception as e:
             log.warning("review: %s", e)
             return
+        rnd = (db.kv_get(f"review_round_{pid}", 0) or 0) + 1
+        db.kv_set(f"review_round_{pid}", rnd)
         db.kv_set(f"review_{pid}", {"res": res, "kind": kind})
-        btns = kb([("🛠 Исправить по замечаниям", f"a|autofix|{pid}"), ("👌 Оставить", f"a|noop|0")]) \
-            if res.get("issues") else None
-        self.ui.send(review.format_review(pid, res, kind), btns)
+        text = review.format_review(pid, res, kind, rnd)
+        btns = None
+        if review.important(res):
+            if rnd <= 3:
+                btns = kb([("🛠 Исправить по замечаниям", f"a|autofix|{pid}"), ("👌 Оставить", f"a|noop|0")])
+            else:   # не гоняться за идеалом: после 3 кругов — решает автор
+                text += "\n\nЭто уже 4-я проверка. Если ролик понятен — смело одобряй, остальное мелочи."
+        self.ui.send(text, btns)
 
     def autofix(self, pid):
         saved = db.kv_get(f"review_{pid}")

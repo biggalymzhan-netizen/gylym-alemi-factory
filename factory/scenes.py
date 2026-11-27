@@ -153,14 +153,14 @@ def t_hook(s, p, dur):
 
 
 # ---------- общие помощники v3 ----------
-CONTENT_Y = 2.4        # центр зоны объектов (между верхом кадра и субтитрами)
-CONTENT_H = 8.8        # высота зоны объектов
+CONTENT_Y = 2.9        # центр зоны объектов: от −1.1 (выше Зерека и субтитров) до 6.9
+CONTENT_H = 8.0        # высота зоны объектов
 
 
 def buddy(s, emotion="happy"):
     """Маленький Зерек в правом нижнем углу — «рассказывает» сцену."""
-    z = zerek(emotion if emotion in ("happy", "thinking", "aha", "surprised", "laugh") else "happy", 2.1)
-    z.move_to(RIGHT * 3.15 + DOWN * 2.55)
+    z = zerek(emotion if emotion in ("happy", "thinking", "aha", "surprised", "laugh") else "happy", 1.8)
+    z.move_to(RIGHT * 3.3 + DOWN * 2.65)
     s.play(FadeIn(z, shift=LEFT * 1.2), run_time=0.35, rate_func=rate_functions.ease_out_back)
     bob(z, 0.05, 2.0, 0.7)
     return z, 0.35
@@ -339,12 +339,10 @@ def light_hit(s, obj, sun_pt, mode, ray_len=3.4):
     else:
         flash = glow(w * 0.16, WHITE, layers=20, max_op=0.55, spread=0.9).move_to(c)
         r0 = w * 0.42
-        rays = scatter_rays(c, r0=r0, r1=r0 + ray_len)
+        rays = scatter_rays(c, r0=r0, r1=r0 + ray_len, white=True)   # белый свет разлетается белым
         s.play(FadeIn(flash, scale=0.3), run_time=0.2)
         s.play(LaggedStart(*[Create(r) for r in rays], lag_ratio=0.05), flash.animate.scale(0.7),
                run_time=0.8)
-        # цветные лучи сливаются в белое сияние
-        s.play(*[r.animate.set_color(WHITE) for r in rays], run_time=0.6)
         OBJ.pulse(flash, 0.06, 3.0)
         for i, r in enumerate(rays):
             r.add_updater(lambda m, dt, i=i: m[1].set_stroke(opacity=0.6 + 0.4 * np.sin(4 * OBJ._tick(m, dt) + i)))
@@ -370,23 +368,25 @@ def t_reflect(s, p, dur):
         if L.get("label"):
             s.play(FadeIn(a[1]), run_time=0.3)
         used += 0.3 + 1.2
-        used = wait_until(s, used, dur * 0.45)
+        used = wait_until(s, used, dur * 0.45)  # второй предмет — ко второй половине фразы
         lb = light_hit(s, b.obj, sun.get_center() + DOWN * 0.6, R.get("mode", "scatter"), 1.6)
         if R.get("label"):
             s.play(FadeIn(b[1]), run_time=0.3)
-        used += 0.3 + 2.3
+        used += 0.3 + 1.7
         grp.add(sun, a, b, la, lb)
     else:
         name = p.get("obj", "snowflake")
-        o = put(obj_live(name, p.get("label", ""), 4.2, 58), UP * 2.2)
-        sun.move_to(UP * 6.5 + LEFT * 2.9)
+        o = put(obj_live(name, "", 3.8), UP * 2.6)
+        sun.move_to(UP * 6.6 + LEFT * 2.9)
+        lab = label_text(p["label"], size=60, max_w=4.2).move_to(UP * 6.6 + RIGHT * 1.8) if p.get("label") else None
         s.play(FadeIn(sun, scale=0.4), FadeIn(o.obj, scale=0.5), run_time=0.6)
         used += 0.6
         li = light_hit(s, o.obj, sun.get_center(), p.get("mode", "scatter"), 2.6)
-        used += 2.3 if p.get("mode", "scatter") == "scatter" else 1.2
-        if p.get("label"):
-            s.play(FadeIn(o[1]), run_time=0.3)
+        used += 1.7 if p.get("mode", "scatter") == "scatter" else 1.2
+        if lab is not None:
+            s.play(FadeIn(lab, scale=1.3), run_time=0.3)
             used += 0.3
+            grp.add(lab)
         grp.add(sun, o, li)
     return grp, used
 
@@ -394,27 +394,27 @@ def t_reflect(s, p, dur):
 def t_color_mix(s, p, dur):
     """Все цвета сливаются в белый. params: {"label": "ақ"}"""
     z, used = buddy(s, p.get("emotion", "aha"))
-    c = UP * 3.4
-    starts = [c + 3.6 * np.array([np.cos(a), np.sin(a), 0]) for a in np.linspace(PI * 0.15, PI * 0.85, 7)]
-    starts = [st + DOWN * 0.2 for st in starts]
-    beams = VGroup(*[beam(st, c, col, 9) for st, col in zip(starts, RAINBOW)])
-    s.play(LaggedStart(*[Create(b) for b in beams], lag_ratio=0.12), run_time=1.2)
-    white = VGroup(glow(0.9, WHITE, layers=24, max_op=0.95), Circle(radius=0.5, stroke_width=0, fill_color=WHITE,
+    c = UP * 3.2
+    starts = [c + 3.1 * np.array([np.cos(a), np.sin(a), 0]) for a in np.linspace(PI * 0.12, PI * 0.88, 7)]
+    beams = VGroup(*[beam(st, c, col, 10) for st, col in zip(starts, RAINBOW)])
+    s.play(LaggedStart(*[Create(b) for b in beams], lag_ratio=0.12), run_time=1.1)
+    white = VGroup(glow(0.75, WHITE, layers=24, max_op=0.7), Circle(radius=0.45, stroke_width=0, fill_color=WHITE,
                                                                      fill_opacity=1)).move_to(c)
-    s.play(FadeIn(white, scale=0.2), *[b.animate.set_opacity(0.35) for b in beams], run_time=0.7)
-    OBJ.pulse(white, 0.08, 3.0)
-    used += 1.9
-    e = OBJ.alive("eye", OBJ.eye().scale(1.4)).move_to(DOWN * 0.2)
-    look = DashedLine(c + DOWN * 0.7, e.get_top() + UP * 0.2, color=WHITE, stroke_width=5, dash_length=0.2)
-    grp = VGroup(z, beams, white, e, look)
-    used = wait_until(s, used, dur * 0.45)
+    grp = VGroup(z, beams, white)
+    anims = [FadeIn(white, scale=0.2), *[b.animate.set_opacity(0.3) for b in beams]]
+    if p.get("label"):    # «ақ» — сразу, крупно и ярко
+        lb = title_text(p["label"], size=120, color=WHITE).next_to(white, RIGHT, buff=0.6)
+        anims.append(FadeIn(lb, scale=1.6))
+        grp.add(lb)
+    s.play(*anims, run_time=0.7)
+    OBJ.pulse(white, 0.06, 3.0)
+    used += 1.8
+    e = OBJ.alive("eye", OBJ.eye().scale(1.8)).move_to(DOWN * 0.3)
+    look = DashedLine(c + DOWN * 0.7, e.get_top() + UP * 0.15, color=WHITE, stroke_width=5, dash_length=0.2)
+    used = wait_until(s, used, dur * 0.4)
     s.play(FadeIn(e, scale=0.5), Create(look), run_time=0.6)
     used += 0.6
-    if p.get("label"):
-        lb = title_text(p["label"], size=80, color=WHITE).next_to(white, RIGHT, buff=0.8)
-        s.play(FadeIn(lb, scale=1.5), run_time=0.4)
-        used += 0.4
-        grp.add(lb)
+    grp.add(e, look)
     return grp, used
 
 
@@ -424,8 +424,16 @@ def t_fact(s, p, dur):
     card = VGroup(RoundedRectangle(corner_radius=0.35, width=card_t.width + 0.8, height=card_t.height + 0.6,
                                    stroke_color=GLOW, stroke_width=4, fill_color=BG_BOT, fill_opacity=0.9), card_t)
     card.move_to(UP * 3.3)
-    z = zerek(p.get("emotion", "surprised"), 3.8).move_to(DOWN * 0.8)
-    s.play(FadeIn(z, scale=0.6, shift=UP), run_time=0.5, rate_func=rate_functions.ease_out_back)
+    obj = None
+    if p.get("obj") in OBJ.LIBRARY:
+        z = zerek(p.get("emotion", "surprised"), 3.2).move_to(DOWN * 1.0 + RIGHT * 1.7)
+        obj = put(obj_live(p["obj"], "", 2.4), DOWN * 0.6 + LEFT * 2.0)
+    else:
+        z = zerek(p.get("emotion", "surprised"), 3.8).move_to(DOWN * 0.8)
+    s.play(FadeIn(z, scale=0.6, shift=UP), *([FadeIn(obj, scale=0.4)] if obj else []), run_time=0.5,
+           rate_func=rate_functions.ease_out_back)
+    if obj:
+        bob(obj, 0.08, 1.4)
     s.play(FadeIn(ex, scale=1.6), run_time=0.4, rate_func=rate_functions.ease_out_back)
     s.play(FadeIn(card, shift=UP * 0.4), run_time=0.5)
     bob(z, 0.06, 2.0)
@@ -442,7 +450,7 @@ def t_fact(s, p, dur):
     u.add_updater(orbit)
     s.add(u)
     OBJ.pulse(ex, 0.04, 4.0)
-    return VGroup(ex, card, z, u), 1.4
+    return VGroup(ex, card, z, u, *([obj] if obj else [])), 1.4
 
 
 def t_outro(s, p, dur):
@@ -452,10 +460,17 @@ def t_outro(s, p, dur):
     btn_t = Text(p.get("text", "Жазыл!"), font=FONT, weight=BOLD, font_size=60, color=INK)
     btn = VGroup(RoundedRectangle(corner_radius=0.45, width=btn_t.width + 1.0, height=1.0, stroke_width=0,
                                   fill_color=SUN, fill_opacity=1), btn_t).move_to(DOWN * 2.4)
-    s.play(FadeIn(z, scale=0.6, shift=UP), Write(name), run_time=0.8)
+    s.play(FadeIn(z, scale=0.6, shift=UP), FadeIn(name, scale=1.2), run_time=0.5)
     s.play(FadeIn(u, scale=0.2), FadeIn(btn, scale=0.5), run_time=0.5, rate_func=rate_functions.ease_out_back)
-    bob(u, 0.15, 2.5)
-    bob(z, 0.05, 1.8)
+    # Зерек машет (покачивается от «плеч»), Ұшқын кружит вокруг него
+    OBJ.wobble(z, 0.09, 3.2, pivot=lambda m: m.get_bottom())
+    zc, u.t_ = z.get_center(), 0.0
+
+    def orbit(m, dt):
+        m.t_ += dt
+        a = 1.8 * m.t_
+        m.move_to(zc + np.array([2.6 * np.cos(a), 2.4 * np.sin(a), 0]))
+    u.add_updater(orbit)
     btn.p_t = 0.0
 
     def pulse(m, dt):
@@ -464,7 +479,7 @@ def t_outro(s, p, dur):
         m.scale(k / getattr(m, "p_k", 1.0))
         m.p_k = k
     btn.add_updater(pulse)
-    return VGroup(z, u, name, btn), 1.3
+    return VGroup(z, u, name, btn), 1.0
 
 
 def t_sky_scatter(s, p, dur):

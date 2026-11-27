@@ -74,7 +74,7 @@ def tech_checks(video, job=None, fps=4):
         issues.append((scene_at(starts, hot[0] / fps),
                        f"почти белый экран ≈{len(hot) / fps:.1f} с (с {hot[0] / fps:.0f}-й секунды) — режет глаз"))
     dark_empty = np.where(pic.std(axis=(1, 2)) < 6)[0]
-    if len(dark_empty) / fps >= 1.5:
+    if len(dark_empty) / fps >= 2.0:          # короткие пустые моменты — это переходы
         issues.append((scene_at(starts, dark_empty[0] / fps),
                        f"пустой кадр ≈{len(dark_empty) / fps:.1f} с (с {dark_empty[0] / fps:.0f}-й секунды)"))
     d = duration(video)
@@ -120,20 +120,30 @@ def contact_sheet(video, out_png, fps=1, cols=8, width=270):
     return out_png
 
 
-REVIEW_SYSTEM = """Ты — строгий режиссёр детского научного YouTube Shorts-канала «Ғылым әлемі» (казахский язык, дети 8–12 лет).
-Тебе дают раскадровку ролика (кадр каждую секунду, номер секунды в углу), сценарий по сценам и технические замечания.
-Проверь как зритель-ребёнок и как редактор:
-- понятна ли картинка без звука: показывает ли она то, о чём говорится в фразе (не противоречит ли — например радуга, когда речь о смешении цветов в белый);
-- нет ли статики, мелких или обрезанных объектов, налезания объектов/подписей на субтитры или на Зерека, пустых кадров, слишком яркой вспышки;
-- одна ли идея на сцену, не перегружен ли кадр текстом;
-- темп: не висит ли одна картинка слишком долго.
-Возможности правки (только этими средствами!): шаблоны hook, show, compare, process, fact, outro, sky_scatter, reflect, color_mix;
-объекты из библиотеки; подписи; эмоции Зерека; переходы zoom/slide/flash/spark. Если нужного объекта нет — так и напиши.
-Ответ — ТОЛЬКО JSON без markdown:
+def _review_system():
+    """Правила для контролёра. Возможности завода берём прямо из инструкции сценариста —
+    чтобы контролёр не придумывал несуществующие настройки."""
+    s = agent.SYSTEM
+    caps = s[s.find("ШАБЛОНЫ СЦЕН"):s.find("Эмоции Зерека")]
+    return """Ты — опытный и доброжелательный режиссёр детского научного YouTube Shorts-канала «Ғылым әлемі»
+(казахский язык, дети 8–12 лет). Тебе дают раскадровку (кадр в секунду, номер секунды в углу), сценарий и технические замеры.
+Задача: найти то, что РЕАЛЬНО мешает ребёнку понять идею, — а не довести ролик до идеала. Хороший детский Shorts ≠ идеальный.
+
+Уровни замечаний:
+- "важно": картинка противоречит словам; ключевой предмет, о котором говорят, не показан; объект или подпись
+  закрывает Зерека или субтитры; картинка стоит без движения дольше 5 секунд.
+- "мелочь": всё остальное (размеры, оттенки, вкус). Мелочей — не больше 2, можно 0.
+Не отмечай: кадр на стыке сцен (переход), первую секунду сцены, длину субтитров (их режет завод сам).
+Если важных замечаний нет — verdict "ok".
+
+Предлагай правки ТОЛЬКО через то, что есть у завода (ниже). Не придумывай новых настроек вроде "label_pos" или "rays".
+Если нужного нет в библиотеке — так и напиши в problem, а fix оставь пустым.
+
+""" + caps + """
+Ответ — ТОЛЬКО валидный JSON без markdown. Внутри текста не используй двойные кавычки, для цитат — «ёлочки».
 {"verdict": "ok" или "fix", "summary": "1 предложение по-русски",
- "issues": [{"scene": номер сцены, "problem": "что не так, по-русски, коротко", "fix": "конкретная правка для сценариста по-русски"}]}
-Не придирайся к мелочам; максимум 5 самых важных замечаний. Если всё хорошо — verdict "ok" и пустой список.
-ВАЖНО для JSON: внутри текста НЕ используй двойные кавычки " — для цитат только «ёлочки». Ответ должен быть валидным JSON."""
+ "issues": [{"scene": номер, "level": "важно" или "мелочь", "problem": "коротко по-русски", "fix": "правка сценария по-русски"}]}
+Максимум 3 важных замечания."""
 
 
 def ai_review(video, script, tech):
@@ -148,7 +158,7 @@ def ai_review(video, script, tech):
         {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
     ]
     msgs = [{"role": "user", "content": content}]
-    text = agent.call_claude(msgs, system=REVIEW_SYSTEM, max_tokens=3000)
+    text = agent.call_claude(msgs, system=_review_system(), max_tokens=3000)
     try:
         return _parse_json(text)
     except ValueError as e:
@@ -156,7 +166,7 @@ def ai_review(video, script, tech):
         msgs += [{"role": "assistant", "content": text},
                  {"role": "user", "content": f"Это невалидный JSON ({e}). Повтори тот же ответ строго валидным JSON, "
                                              "цитаты внутри текста — только «ёлочками»."}]
-        return _parse_json(agent.call_claude(msgs, system=REVIEW_SYSTEM, max_tokens=3000))
+        return _parse_json(agent.call_claude(msgs, system=_review_system(), max_tokens=3000))
 
 
 def _parse_json(text):
@@ -183,27 +193,38 @@ def review(video, script, job=None, use_ai=True):
     have = {(i.get("scene"), i.get("problem")) for i in res.get("issues", [])}
     for s, t in tech:
         if (s, t) not in have:
-            res.setdefault("issues", []).append({"scene": s, "problem": t, "fix": ""})
-    if res.get("issues"):
+            res.setdefault("issues", []).append({"scene": s, "problem": t, "fix": "", "level": "важно"})
+    if any(i.get("level", "важно") == "важно" for i in res.get("issues", [])):
         res["verdict"] = "fix"
     return res
 
 
-def format_review(pid, res, kind):
+def important(res):
+    return [i for i in res.get("issues", []) if i.get("level", "важно") == "важно"]
+
+
+def format_review(pid, res, kind, round_no=1):
     head = "👀 превью" if kind == "preview" else "🎬 видео"
-    if res.get("verdict") == "ok" and not res.get("issues"):
-        return f"🔍 Контролёр: {head} #{pid} — замечаний нет. {res.get('summary', '')}".strip()
-    lines = [f"🔍 Контролёр: {head} #{pid}. {res.get('summary', '')}".strip()]
-    for it in res.get("issues", [])[:7]:
+    imp = important(res)
+    minor = [i for i in res.get("issues", []) if i not in imp]
+    if not imp:
+        t = f"🔍 Контролёр: {head} #{pid} — ✅ можно одобрять. {res.get('summary', '')}".strip()
+        if minor:
+            t += "\nМелочи (по желанию):\n" + "\n".join(f"• сцена {i.get('scene')}: {i.get('problem')}" for i in minor)
+        return t
+    lines = [f"🔍 Контролёр: {head} #{pid}, проверка №{round_no}. {res.get('summary', '')}".strip()]
+    for it in imp[:4]:
         sc = f"сцена {it['scene']}: " if it.get("scene") else ""
         lines.append(f"• {sc}{it.get('problem', '')}" + (f"\n   → {it['fix']}" if it.get("fix") else ""))
+    if minor:
+        lines.append(f"(+ мелочей: {len(minor)} — не обязательно)")
     return "\n".join(lines)
 
 
 def fix_request(res):
     """Текст правки для агента из замечаний контролёра."""
     parts = []
-    for it in res.get("issues", []):
+    for it in important(res):
         sc = f"Сцена {it['scene']}: " if it.get("scene") else ""
         parts.append(sc + (it.get("fix") or it.get("problem", "")))
     return "Исправь по замечаниям контролёра: " + " ".join(parts)
