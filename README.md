@@ -82,3 +82,6 @@ factory/render.py   — сборка: голос → видео → Telegram
 assets/             — Зерек, Ұшқын, шрифт Nunito (OFL)
 jobs/example.json   — пример: «Аспан неге көк?»
 ```
+
+
+_Проверка обновления из Telegram — 28.11.2026._
