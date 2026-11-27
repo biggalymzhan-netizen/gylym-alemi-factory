@@ -25,7 +25,8 @@ TOKEN = os.environ.get("GITHUB_TOKEN", "")
 
 def _git(*args, check=True):
     r = subprocess.run(["git", "-c", "user.name=Gylym bot", "-c", "user.email=bot@gylym.local", *args],
-                       cwd=C.ROOT, capture_output=True, text=True, timeout=120)
+                       cwd=C.ROOT, capture_output=True, text=True, timeout=120,
+                       env=dict(os.environ, TZ=os.environ.get("TZ_LOCAL", "Asia/Almaty")))
     if check and r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip()[-400:])
     return r.stdout.strip()
@@ -37,7 +38,7 @@ def _push_url():
 
 def version():
     try:
-        return _git("log", "-1", "--format=%h · %cd · %s", "--date=format:%d.%m %H:%M")
+        return _git("log", "-1", "--format=%h · %cd · %s", "--date=format-local:%d.%m %H:%M")
     except Exception as e:
         return f"неизвестно ({e})"
 

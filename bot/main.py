@@ -58,6 +58,8 @@ class TelegramUI:
         try:
             r = requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendMessage",
                               json=body, timeout=30).json()
+            if not r.get("ok"):
+                log.warning("Telegram не принял сообщение: %s | текст: %s", r.get("description"), text[:120])
             return r.get("result", {}).get("message_id")
         except Exception as e:
             log.warning("send: %s", e)
@@ -73,15 +75,20 @@ def mine(update: Update):
     return chat and str(chat.id) == C.TELEGRAM_CHAT_ID
 
 
+JOBS = set()      # ссылки на фоновые задачи: без них Python может «потерять» задачу вместе с её ошибкой
+
+
 async def run(fn, *args):
-    """Долгую работу — в отдельный поток, чтобы бот не «замирал»."""
+    """Долгую работу — в отдельный поток, чтобы бот не «замирал». Любая ошибка — в журнал и в чат."""
     async def job():
         try:
             await asyncio.to_thread(fn, *args)
-        except Exception as e:
-            log.exception("job")
-            ui.send(f"⚠️ Ошибка: {e}")
-    asyncio.create_task(job())
+        except BaseException as e:
+            log.exception("job %s", getattr(fn, "__name__", fn))
+            ui.send(f"⚠️ Ошибка ({getattr(fn, '__name__', '')}): {e}")
+    t = asyncio.create_task(job())
+    JOBS.add(t)
+    t.add_done_callback(JOBS.discard)
 
 
 def num_arg(text, default):
@@ -192,9 +199,12 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 def check_update(name):
     ui.send(f"🔍 Проверяю обновление «{name}»…")
+    log.info("проверка обновления %s", name)
     try:
         files = selfupdate.check(UPDATE_ZIP)
+        log.info("проверка пройдена: %s", files)
     except Exception as e:
+        log.warning("проверка не прошла: %s", e)
         ui.send(f"❌ Обновление не прошло проверку, ничего не менял.\n{e}")
         return
     db.kv_set("update_name", name)
