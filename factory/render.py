@@ -147,7 +147,8 @@ def main():
     chat = job.get("chat_id") or os.environ.get("CHAT_ID", "")
     quality = job.get("quality") or os.environ.get("QUALITY") or "draft"
     try:
-        tg_message(chat, f"🎬 Собираю «{job.get('title', 'видео')}» ({'черновик' if quality == 'draft' else 'финал'})…")
+        if not job.get("quiet"):
+            tg_message(chat, f"🎬 Собираю «{job.get('title', 'видео')}» ({'черновик' if quality == 'draft' else 'финал'})…")
         path = prepare(job)
         video = render(path, quality)
         music = pick_music(job)
@@ -161,12 +162,14 @@ def main():
         size_mb = os.path.getsize(video) / 1e6
         print(f"OK: {video} ({size_mb:.1f} MB)")
         if TOKEN and chat:
-            cap = f"✅ {job.get('title', '')}\n{'Черновик 540p' if quality == 'draft' else 'Финал 1080p'}"
+            cap = job.get("caption") or f"✅ {job.get('title', '')}\n{'Черновик 540p' if quality == 'draft' else 'Финал 1080p'}"
             data = {"chat_id": chat, "caption": cap, "supports_streaming": "true"}
             if job.get("reply_markup"):
                 data["reply_markup"] = json.dumps(job["reply_markup"])
             res = tg_api("sendVideo", data, files={"video": video})
-            if not res.get("ok"):
+            if res.get("ok"):
+                print(f"TG_MSG_ID={res['result']['message_id']}")   # бот запомнит, чтобы принимать правки ответом
+            else:
                 tg_message(chat, f"⚠️ Видео собрано, но Telegram не принял: {res.get('description')}")
     except Exception as e:
         traceback.print_exc()

@@ -30,7 +30,9 @@ HELP = """🐆 Ғылым әлемі — команды
 /список — идеи в очереди
 Просто текст — добавлю тему в трекер и проверю конкурентов
 
-Правка сценария — ответь (reply) на сообщение со сценарием."""
+Правка сценария — ответь (reply) на сообщение со сценарием.
+👀 Превью — посмотреть анимацию без голоса (кнопка под сценарием).
+Правка анимации — ответь текстом на превью или на готовое видео."""
 
 
 class TelegramUI:
@@ -117,11 +119,11 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif cmd:
         ui.send("Не знаю такую команду. /help")
     elif msg.reply_to_message:
-        p = db.by_review_msg(msg.reply_to_message.message_id)
+        p, kind = db.by_any_msg(msg.reply_to_message.message_id)
         if p:
-            await run(svc.revise, p["id"], text)
+            await run(svc.revise, p["id"], text, kind)
         else:
-            ui.send("Чтобы поправить сценарий, ответь именно на сообщение со сценарием (🎬 #…).")
+            ui.send("Чтобы поправить, ответь на сообщение со сценарием (🎬 #…), на превью или на готовое видео.")
     else:
         await run(svc.add_idea_checked, text)
 
@@ -154,6 +156,14 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.revise, pid, "Напиши совсем другой вариант на ту же тему: другой крючок и объяснения.")
     elif act == "cancel":
         await run(lambda: _locked(svc.cancel, pid))
+    elif act in ("later", "noop"):
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)   # убрать кнопки, чтобы было видно, что нажато
+        except Exception:
+            pass
+        await run(svc.later, pid)
+    elif act == "preview":
+        await run(svc.preview, pid)
     elif act == "rec":
         await run(lambda: _locked(svc.start_recording, pid))
     elif act == "redo":

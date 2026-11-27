@@ -42,6 +42,10 @@ def conn():
 def init():
     with conn() as c:
         c.executescript(SCHEMA)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(projects)")}
+        for col in ("preview_msg_id", "video_msg_id"):      # добавлены позже — дописать в старую базу
+            if col not in cols:
+                c.execute(f"ALTER TABLE projects ADD COLUMN {col} INTEGER")
 
 
 def _row(r):
@@ -69,6 +73,16 @@ def get(pid):
 def by_review_msg(msg_id):
     with conn() as c:
         return _row(c.execute("SELECT * FROM projects WHERE review_msg_id=?", (msg_id,)).fetchone())
+
+
+def by_any_msg(msg_id):
+    """Проект и вид сообщения, на которое ответили: 'script', 'preview' или 'video'."""
+    with conn() as c:
+        for col, kind in (("review_msg_id", "script"), ("preview_msg_id", "preview"), ("video_msg_id", "video")):
+            r = c.execute(f"SELECT * FROM projects WHERE {col}=?", (msg_id,)).fetchone()
+            if r:
+                return _row(r), kind
+    return None, None
 
 
 def update(pid, **kw):

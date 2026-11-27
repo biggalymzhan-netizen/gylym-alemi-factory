@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -23,8 +24,13 @@ def kb(*rows):
 
 
 def review_buttons(pid):
-    return kb([("✅ Одобрить", f"a|approve|{pid}")],
+    return kb([("✅ Одобрить", f"a|approve|{pid}"), ("👀 Превью", f"a|preview|{pid}")],
               [("🔄 Другой вариант", f"a|regen|{pid}"), ("❌ Отмена", f"a|cancel|{pid}")])
+
+
+def approved_buttons(pid):
+    return kb([("🎙 Записать сейчас", f"a|rec|{pid}"), ("👀 Превью", f"a|preview|{pid}")],
+              [("⏳ Позже (/запись — всё сразу)", f"a|later|{pid}")])
 
 
 class Service:
@@ -37,7 +43,7 @@ class Service:
         # недособранные после перезапуска — снова в очередь
         for p in db.list_stage("voiced", "rendering"):
             db.update(p["id"], stage="voiced")
-            self.renders.put(p["id"])
+            self.renders.put((p["id"], "final"))
 
     # ---------------- СЦЕНАРИИ ----------------
     def new_project(self, topic, row=None, quiet=False):
@@ -60,19 +66,48 @@ class Service:
         sheets.set_status(row, "Сценарий")
         return pid
 
-    def revise(self, pid, request):
+    def revise(self, pid, request, mode="script"):
+        """Правка ответом. mode: 'script' — на сценарий, 'preview'/'video' — правка анимации."""
         p = db.get(pid)
-        if not p or p["stage"] not in ("review", "approved"):
-            self.ui.send("Этот сценарий уже нельзя править (он озвучен или отменён).")
+        if p and p["stage"] == "rendering":
+            self.ui.send(f"⏳ #{pid} сейчас собирается. Дождись видео и ответь на него.")
             return
-        self.ui.send(f"✏️ Переписываю #{pid}…")
+        if not p or p["stage"] not in ("review", "approved", "voiced", "ready"):
+            self.ui.send("Этот ролик уже нельзя править (он опубликован или отменён).")
+            return
+        visual = mode in ("preview", "video")
+        self.ui.send(f"🎨 Правлю анимацию #{pid}…" if visual else f"✏️ Переписываю #{pid}…")
         try:
-            script, msgs = agent.revise(p["messages"], request)
+            script, msgs = agent.revise(p["messages"], (agent.VISUAL_PREFIX + request) if visual else request)
         except Exception as e:
             self.ui.send(f"⚠️ #{pid}: {e}")
             return
-        mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
-        db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid, voices=[])
+        # голос сохраняем для фраз, текст которых не изменился
+        old, voices = p["script"]["scenes"], list(p["voices"] or [])
+        new_voices = [voices[i] if i < len(old) and i < len(voices) and voices[i]
+                      and old[i]["voice"] == sc["voice"] else None
+                      for i, sc in enumerate(script["scenes"])]
+        had_voice = any(voices)
+        was = p["stage"]
+        if was == "review":
+            mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
+            db.update(pid, script=script, messages=msgs, review_msg_id=mid, voices=new_voices)
+        elif was == "approved" or not all(new_voices):
+            mid = self.ui.send(agent.format_script(script, pid), approved_buttons(pid))
+            db.update(pid, stage="approved", script=script, messages=msgs, review_msg_id=mid, voices=new_voices)
+            if had_voice and not all(new_voices):
+                changed = ", ".join(str(i + 1) for i, x in enumerate(new_voices) if not x)
+                sheets.set_status(p["row"], "Озвучка")
+                self.ui.send(f"🎙 В #{pid} изменился текст фраз {changed} — перезапиши только их: /запись. "
+                             "Остальной голос сохранён.")
+        else:   # озвучен полностью, голос подходит — сразу пересобрать
+            mid = self.ui.send(agent.format_script(script, pid))
+            db.update(pid, stage="voiced", script=script, messages=msgs, review_msg_id=mid, voices=new_voices)
+            self.renders.put((pid, "final"))
+            self.ui.send(f"🏭 #{pid}: голос прежний — пересобираю видео с новой анимацией (5–10 минут).")
+            return
+        if visual:
+            self.preview(pid)
 
     def batch(self, n):
         busy_rows = {p["row"] for p in db.list_stage("writing", "review", "approved", "voiced",
@@ -115,8 +150,13 @@ class Service:
             self.ui.send(f"👍 #{pid} одобрен и добавлен в текущую запись.")
             self._session_add(pid)
         else:
-            self.ui.send(f"👍 #{pid} одобрен.", kb([("🎙 Записать сейчас", f"a|rec|{pid}")],
-                                                     [("⏳ Позже (/запись — всё сразу)", "a|noop|0")]))
+            self.ui.send(f"👍 #{pid} одобрен.", approved_buttons(pid))
+
+    def later(self, pid):
+        n = len(db.list_stage("approved"))
+        who = f"#{pid}" if pid else "Сценарий"
+        self.ui.send(f"⏳ Хорошо, {who} ждёт озвучки. Одобрено и ждёт записи: {n}.\n"
+                     "Когда будешь готова — /запись, и я дам фразы всех одобренных сценариев по очереди.")
 
     def cancel(self, pid):
         p = db.get(pid)
@@ -210,7 +250,7 @@ class Service:
         if self._missing(p) is None:
             db.update(pid, stage="voiced")
             sheets.set_status(p["row"], "Монтаж")
-            self.renders.put(pid)
+            self.renders.put((pid, "final"))
             self.ui.send(f"🏭 #{pid} озвучен полностью — отправил на сборку.")
         self._next()
 
@@ -236,55 +276,99 @@ class Service:
         self.ui.send(f"#{pid}: какую фразу перезаписать?", kb(row))
 
     # ---------------- СБОРКА ----------------
-    def _job(self, p, quality="final"):
+    def _job(self, p, preview=False):
+        pid = p["id"]
+        voices = list(p["voices"] or [])
         scenes = []
-        for sc, v in zip(p["script"]["scenes"], p["voices"]):
-            scenes.append({"template": sc["template"], "sub": sc["voice"], "params": sc.get("params", {}),
-                           "audio_file_id": v["file_id"] if v else ""})
-        return {"title": p["script"]["title"], "chat_id": C.TELEGRAM_CHAT_ID, "quality": quality,
-                "scenes": scenes,
+        for i, sc in enumerate(p["script"]["scenes"]):
+            v = voices[i] if i < len(voices) else None
+            d = {"template": sc["template"], "sub": sc["voice"], "params": sc.get("params", {}),
+                 "audio_file_id": "" if preview or not v else v["file_id"]}
+            if sc.get("transition"):
+                d["transition"] = sc["transition"]
+            scenes.append(d)
+        title = p["script"]["title"]
+        if preview:
+            nxt = ([{"text": "✅ Одобрить", "callback_data": f"a|approve|{pid}"}] if p["stage"] == "review" else
+                   [{"text": "🎙 Записать", "callback_data": f"a|rec|{pid}"}] if p["stage"] == "approved" else [])
+            return {"title": title, "chat_id": C.TELEGRAM_CHAT_ID, "quality": "draft", "music": "none",
+                    "quiet": True, "scenes": scenes,
+                    "caption": f"👀 Превью #{pid} «{title}» — без голоса, тайминг примерный.\n"
+                               "🎨 Правка анимации — ОТВЕТЬ на это видео текстом, например: "
+                               "«в 2-й сцене вместо солнца покажи облако», «в 3-й сделай сравнение льда и воды», "
+                               "«Зерек в начале пусть удивляется».",
+                    "reply_markup": {"inline_keyboard": [nxt]} if nxt else None}
+        return {"title": title, "chat_id": C.TELEGRAM_CHAT_ID, "quality": "final", "scenes": scenes,
+                "caption": f"✅ #{pid} «{title}» — финал 1080p.\n"
+                           "🎨 Правка анимации — ответь на это видео текстом (голос сохранится).",
                 "reply_markup": {"inline_keyboard": [
-                    [{"text": "📺 Текст для YouTube", "callback_data": f"a|meta|{p['id']}"},
-                     {"text": "✅ Опубликовано", "callback_data": f"a|pub|{p['id']}"}],
-                    [{"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{p['id']}"}]]}}
+                    [{"text": "📺 Текст для YouTube", "callback_data": f"a|meta|{pid}"},
+                     {"text": "✅ Опубликовано", "callback_data": f"a|pub|{pid}"}],
+                    [{"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{pid}"}]]}}
 
     def _render_worker(self):
         while True:
-            pid = self.renders.get()
+            pid, kind = self.renders.get()
             try:
-                self.render(pid)
+                self.render(pid, kind)
             except Exception:
                 log.error(traceback.format_exc())
+                self.ui.send(f"❌ #{pid}: сборка упала, подробности в журнале сервера.")
             finally:
                 self.renders.task_done()
 
-    def render(self, pid):
+    def preview(self, pid):
         p = db.get(pid)
-        if not p or p["stage"] not in ("voiced", "rendering", "ready"):
+        if not p or p["stage"] not in ("review", "approved", "voiced", "ready"):
             return
-        db.update(pid, stage="rendering")
-        work = os.path.join(C.DATA, "build", str(pid))
+        self.renders.put((pid, "preview"))
+        wait = self.renders.qsize() - 1
+        self.ui.send(f"👀 Собираю превью #{pid} без голоса (1–3 минуты"
+                     + (f", перед ним в очереди: {wait}" if wait > 0 else "") + ")…")
+
+    def render(self, pid, kind="final"):
+        p = db.get(pid)
+        preview = kind == "preview"
+        if not p:
+            return
+        if preview and p["stage"] not in ("review", "approved", "voiced", "ready"):
+            return
+        if not preview:
+            if p["stage"] not in ("voiced", "rendering", "ready"):
+                return
+            db.update(pid, stage="rendering")
+        work = os.path.join(C.DATA, "build", f"{pid}-{kind}")
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work, exist_ok=True)
         job_path = os.path.join(work, "job.json")
-        json.dump(self._job(p), open(job_path, "w", encoding="utf-8"), ensure_ascii=False)
-        out = os.path.join(C.VIDEOS_DIR, f"{pid}.mp4")
+        json.dump(self._job(p, preview), open(job_path, "w", encoding="utf-8"), ensure_ascii=False)
+        out = os.path.join(work, "preview.mp4") if preview else os.path.join(C.VIDEOS_DIR, f"{pid}.mp4")
         env = dict(os.environ, VIDEO_OUT=out, BUILD_DIR=os.path.join(work, "b"))
         r = subprocess.run([sys.executable, "-m", "factory.render", job_path], cwd=C.ROOT, env=env,
                            capture_output=True, text=True, timeout=1800)
-        if r.returncode == 0 and os.path.exists(out):
-            db.update(pid, stage="ready", video=out)
+        m = re.search(r"TG_MSG_ID=(\d+)", r.stdout or "")
+        ok = r.returncode == 0 and os.path.exists(out)
+        if ok and preview:
+            if m:
+                db.update(pid, preview_msg_id=int(m.group(1)))
+            shutil.rmtree(work, ignore_errors=True)
+        elif ok:
+            db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
             shutil.rmtree(work, ignore_errors=True)
         else:
-            db.update(pid, stage="voiced")
             tail = (r.stderr or r.stdout or "")[-600:]
-            self.ui.send(f"❌ #{pid}: ошибка сборки.\n{tail}", kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
+            if preview:
+                self.ui.send(f"❌ #{pid}: превью не собралось.\n{tail}",
+                             kb([("🔁 Превью ещё раз", f"a|preview|{pid}")]))
+            else:
+                db.update(pid, stage="voiced")
+                self.ui.send(f"❌ #{pid}: ошибка сборки.\n{tail}", kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
 
     def rebuild(self, pid):
         p = db.get(pid)
         if p and p["stage"] in ("voiced", "ready") and self._missing(p) is None:
             db.update(pid, stage="voiced")
-            self.renders.put(pid)
+            self.renders.put((pid, "final"))
             self.ui.send(f"🏭 #{pid} снова на сборке.")
 
     # ---------------- ЗАГОТОВКИ И ПУБЛИКАЦИЯ ----------------

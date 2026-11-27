@@ -53,6 +53,8 @@ if [ ! -f "$ENV" ]; then
   read -rsp "  Ключ Anthropic (sk-ant-...): " ANT; echo
   read -rsp "  Ключ Gemini (Enter — пропустить): " GEM; echo
   read -rsp "  Ключ YouTube API (Enter — пропустить): " YT; echo
+  echo "  Проверка длины (сами ключи не показываю): Telegram ${#TG} (норма ~46), Chat ID ${#CHAT}, Anthropic ${#ANT} (~100–110), Gemini ${#GEM}, YouTube ${#YT} (~39)"
+  echo "  Если число в 2–3 раза больше нормы — ключ вставился несколько раз: исправь потом в  nano $DIR/.env"
   cat > "$ENV" <<EOF
 TELEGRAM_BOT_TOKEN=$TG
 TELEGRAM_CHAT_ID=$CHAT
@@ -70,8 +72,10 @@ if [ ! -f "$GJ" ]; then
   echo
   echo "Теперь доступ к Google Таблице."
   echo "Открой скачанный JSON-файл сервисного аккаунта в Блокноте, выдели всё (Ctrl+A), скопируй,"
-  echo "вставь сюда, нажми Enter, затем Ctrl+D."
+  echo "вставь сюда, нажми Enter, затем Ctrl+D. (На экране ключ не появится — так и задумано.)"
+  stty -echo 2>/dev/null || true
   cat > "$GJ"
+  stty echo 2>/dev/null || true
   chown "$USER_NAME:$USER_NAME" "$GJ"; chmod 600 "$GJ"
   python3 -c "import json;d=json.load(open('$GJ'));print('  ✓ Сервисный аккаунт:', d['client_email'])" \
     || { echo "  ✗ Это не похоже на JSON-ключ. Удали файл: rm $GJ и запусти установку ещё раз."; exit 1; }
@@ -109,6 +113,8 @@ chmod +x /usr/local/bin/gylym-update
 
 echo
 read -rp "Ты выключила триггеры в старом боте (Apps Script)? [y/n] " OK
+OK="${OK//[[:space:]]/}"; OK="${OK,,}"
+case "$OK" in y|yes|д|да|l) OK=y ;; esac
 systemctl daemon-reload
 systemctl enable gylym-bot > /dev/null
 if [ "$OK" = "y" ]; then
