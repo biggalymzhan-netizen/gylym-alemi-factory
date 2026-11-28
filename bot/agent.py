@@ -157,16 +157,31 @@ def call_claude(messages, system=SYSTEM, max_tokens=4000, model=None):
 
 
 def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None):
-    """Ответ через «инструмент»: API сам гарантирует правильный JSON (никаких сломанных кавычек)."""
+    """Ответ через «инструмент» answer: его параметры API отдаёт готовым JSON (никаких сломанных кавычек).
+    Новые модели не дают «заставить» вызвать инструмент, поэтому просим словами; ответил текстом — разбираем текст,
+    не вышло — одна повторная просьба."""
     tool = {"name": "answer", "description": "Весь ответ — в параметрах этого инструмента, строго в формате из инструкции.",
             "input_schema": {"type": "object"}}
-    data = _post({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages,
-                  "tools": [tool], "tool_choice": {"type": "tool", "name": "answer"}})
-    for c in data["content"]:
-        if c.get("type") == "tool_use" and isinstance(c.get("input"), dict):
-            return c["input"]
-    return loose_json("".join(c.get("text", "") for c in data["content"] if c.get("type") == "text"))
+    sys2 = system + "\n\nОТВЕТ ДАЙ ТОЛЬКО ВЫЗОВОМ ИНСТРУМЕНТА answer: весь JSON — в его параметрах, без текста вокруг."
 
+    def ask(msgs):
+        data = _post({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": sys2, "messages": msgs,
+                      "tools": [tool], "tool_choice": {"type": "auto"}})
+        for c in data["content"]:
+            if c.get("type") == "tool_use" and isinstance(c.get("input"), dict):
+                return c["input"], None
+        return None, "".join(c.get("text", "") for c in data["content"] if c.get("type") == "text")
+
+    obj, text = ask(messages)
+    if obj is not None:
+        return obj
+    try:
+        return loose_json(text)
+    except ValueError as e:
+        obj, text = ask(list(messages) + [{"role": "assistant", "content": text.strip() or "…"},
+                                         {"role": "user", "content": f"Ответ не разобрать ({e}). Дай тот же ответ "
+                                                                     "вызовом инструмента answer."}])
+        return obj if obj is not None else loose_json(text)
 
 def loose_json(text):
     """JSON из ответа модели: без обёрток ```json, лишних запятых и «умных» кавычек."""
