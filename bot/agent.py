@@ -139,11 +139,40 @@ def call_claude(messages, system=SYSTEM, max_tokens=4000):
     return "".join(c.get("text", "") for c in data["content"] if c.get("type") == "text")
 
 
-def _json_block(text):
+def loose_json(text):
+    """JSON из ответа модели: без обёрток ```json, лишних запятых и «умных» кавычек."""
     a, b = text.find("{"), text.rfind("}")
-    if a < 0 or b < 0:
-        raise ValueError("Агент вернул не JSON")
-    return json.loads(text[a:b + 1])
+    if a < 0 or b <= a:
+        raise ValueError("в ответе нет JSON. Начало ответа: " + text.strip()[:160])
+    raw = text[a:b + 1]
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        fixed = re.sub(r",\s*([}\]])", r"\1", raw).replace("\u201c", "«").replace("\u201d", "»")
+        try:
+            return json.loads(fixed)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"невалидный JSON ({e.msg}, символ {e.pos})") from None
+
+
+def _json_block(text):
+    return loose_json(text)
+
+
+RETRY_JSON = ("Ответ должен быть ТОЛЬКО валидным JSON сценария в нужном формате — без пояснений и вопросов. "
+              "Внутри текстов не используй двойные кавычки, только «ёлочки». Если чего-то не хватает или кадр "
+              "непонятен — всё равно напиши лучший сценарий и отметь это в missing.")
+
+
+def ask_script(messages):
+    """Сценарий от агента; если ответ не JSON — одна повторная попытка с напоминанием формата."""
+    text = call_claude(messages, system=system())
+    try:
+        return parse_script(text)
+    except (ValueError, json.JSONDecodeError) as e:
+        retry = list(messages) + [{"role": "assistant", "content": text.strip() or "…"},
+                                  {"role": "user", "content": f"{RETRY_JSON} (Ошибка: {e})"}]
+        return parse_script(call_claude(retry, system=system()))
 
 
 KNOWN_PARAMS = {
@@ -302,7 +331,7 @@ def media_block(ids=None):
 def write_script(topic, media_ids=None):
     messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + media_block(media_ids)
                  + good_examples()}]
-    script = parse_script(call_claude(messages, system=system()))
+    script = ask_script(messages)
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -314,7 +343,7 @@ def write_from_media(ids, hint=""):
            "Минимум в половине сцен — кадры автора (на весь экран или открыткой), между ними — анимация, которая объясняет. "
            "title — сам вопрос на казахском." + (f" Подсказка автора: «{hint}»." if hint else ""))
     messages = [{"role": "user", "content": req + media_block(ids) + good_examples()}]
-    script = parse_script(call_claude(messages, system=system()))
+    script = ask_script(messages)
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -339,7 +368,7 @@ def revise(messages, request):
     messages = messages[-9:]
     while messages and messages[0]["role"] != "user":
         messages.pop(0)
-    script = parse_script(call_claude(messages, system=system()))
+    script = ask_script(messages)
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 

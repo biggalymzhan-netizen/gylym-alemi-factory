@@ -40,7 +40,7 @@ HELP = """🐆 Ғылым әлемі — команды
 
 Реальные кадры и музыка:
 пришли боту фото или видео (можно с подписью) — Claude опишет и положит в медиатеку; фото лучше файлом
-/кадры — медиатека (/кадры 12 — подробно, /кадры удалить 12)
+/кадры — медиатека (/кадры 12 — подробно, /кадры удалить 12, /кадры описать 12)
 «📷 Кадры» под сценарием — ответь фото/видео на сообщение нужной сцены
 «🎬 Ролик из этих кадров» — Зерек сам придумает вопрос по присланным кадрам
 /музыка — музыка роликов (своя канала или пришли аудиофайл); /памятка — как снимать
@@ -469,6 +469,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(lambda: svc.new_project(sheets.topic_at(pid), pid))
     elif act == "frommedia":
         await run(svc.new_from_media, pid)
+    elif act == "mdesc":
+        await run(svc.describe_again, db.kv_get(f"mbatch_{pid}") or [])
     elif act == "shots":
         await run(svc.shots, pid)
     elif act == "shotsapply":

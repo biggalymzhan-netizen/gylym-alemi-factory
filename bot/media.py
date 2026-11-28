@@ -218,7 +218,8 @@ VISION_PROMPT = """Это кадр для детского научного YouT
  "faces": false,
  "text": "надписи в кадре, если есть"}}
 objects — до 5 главных предметов; x, y — центр предмета в долях ширины и высоты кадра (0..1, от левого верхнего угла).
-faces — true, если крупно видны узнаваемые лица посторонних людей (для детского канала лучше без них)."""
+faces — true, если крупно видны узнаваемые лица посторонних людей (для детского канала лучше без них).
+Строго валидный JSON: внутри текстов НЕ используй двойные кавычки (цитаты и надписи — «ёлочками»)."""
 
 
 def _image_b64(m):
@@ -260,9 +261,19 @@ def describe(m):
         extra += f"Подпись автора: «{m['caption']}» — учти её.\n"
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _image_b64(m)}},
                {"type": "text", "text": VISION_PROMPT.format(extra=extra)}]
-    text = agent.call_claude([{"role": "user", "content": content}], system="Ты внимательный фоторедактор.",
-                             max_tokens=900)
-    info = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    msgs = [{"role": "user", "content": content}]
+    text = agent.call_claude(msgs, system="Ты внимательный фоторедактор. Отвечаешь только JSON.", max_tokens=1500)
+    try:
+        info = agent.loose_json(text)
+    except ValueError as e:
+        # вторая попытка: тот же ответ, но корректным JSON (картинку заново не смотрит)
+        msgs += [{"role": "assistant", "content": text.strip() or "…"},
+                 {"role": "user", "content": f"Это невалидный JSON ({e}). Повтори тот же ответ строго валидным JSON, "
+                                             "надписи и цитаты — только «ёлочками»."}]
+        text = agent.call_claude(msgs, system="Ты внимательный фоторедактор. Отвечаешь только JSON.", max_tokens=1500)
+        info = agent.loose_json(text)
+    if not isinstance(info, dict) or not (info.get("what") or info.get("title")):
+        raise ValueError("пустое описание")
     update(m["id"], info=info)
     return info
 
@@ -286,6 +297,8 @@ def for_agent(m):
     objs = ", ".join(f"{o.get('name')}/{o.get('kk', '')} ({o.get('x')}, {o.get('y')})" for o in i.get("objects", [])[:5])
     kind = f"видео {m['dur']:.0f} с" if m["kind"] == "video" else "фото"
     line = f"#{m['id']} — {kind}, {orient(m)}: {i.get('what') or m.get('caption') or i.get('title', '')}"
+    if not i:
+        line += " (описания нет: Claude не смотрел кадр — опирайся на подпись автора, бери осторожно)"
     if objs:
         line += f" Предметы (x, y): {objs}."
     if i.get("place"):

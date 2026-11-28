@@ -772,7 +772,9 @@ class Service:
             media.describe(m)
             m = media.get(m["id"])
         except Exception as e:
-            log.warning("describe #%s: %s", m["id"], e)
+            log.warning("describe #%s: %s", m["id"], traceback.format_exc())
+            self.ui.send(f"⚠️ Кадр #{m['id']} сохранён, но Claude не смог его описать: {str(e)[:300]}\n"
+                         f"Повторить: /кадры описать {m['id']}")
         ask = db.kv_get(f"shot_ask_{reply_to}") if reply_to else None
         if ask:
             self._attach_shot(ask["pid"], ask["scene"], m)
@@ -783,6 +785,22 @@ class Service:
                 self._attach_shot(p["id"], None, m)
                 return
         self.media_batch.append(m["id"])
+
+    def describe_again(self, ids):
+        """Повторно описать кадры (если в первый раз Claude не справился)."""
+        done, failed = [], []
+        for i in ids:
+            m = media.get(i)
+            if not m:
+                continue
+            try:
+                media.describe(m)
+                done.append(media.short(media.get(i)))
+            except Exception as e:
+                log.warning("describe again #%s: %s", i, traceback.format_exc())
+                failed.append(f"#{i}: {str(e)[:200]}")
+        self.ui.send(("📷 Описала:\n" + "\n".join("• " + d for d in done) if done else "") +
+                     ("\n⚠️ Не получилось:\n" + "\n".join(failed) if failed else ""))
 
     def _flush_media(self):
         ids, self.media_batch = self.media_batch, []
@@ -805,12 +823,17 @@ class Service:
             if m["kind"] == "video" and (m.get("dur") or 0) > 40:
                 note.append("длинное — возьму кусок")
             lines.append("• " + media.short(m) + (f" ⚠️ {', '.join(note)}" if note else ""))
+        rows = [[("🎬 Ролик из этих кадров", f"a|frommedia|{n}")]]
+        if any(not (media.get(i) or {}).get("info") for i in ids):
+            rows.append([("🔁 Описать заново", f"a|mdesc|{n}")])
         self.ui.send(f"📷 В медиатеке ({len(lines)}):\n" + "\n".join(lines) +
-                     "\n\nЗерек подхватит эти кадры, когда тема подойдёт. Или сразу:",
-                     kb([("🎬 Ролик из этих кадров", f"a|frommedia|{n}")]))
+                     "\n\nЗерек подхватит эти кадры, когда тема подойдёт. Или сразу:", rows)
 
     def media_list(self, arg=""):
         parts = arg.split()
+        if parts and parts[0].lower() in ("описать", "describe") and len(parts) > 1:
+            self.describe_again([int(x.lstrip("#")) for x in parts[1:] if x.lstrip("#").isdigit()])
+            return
         if parts and parts[0].lower() in ("удалить", "delete", "del") and len(parts) > 1:
             done = [x for x in parts[1:] if x.lstrip("#").isdigit() and media.delete(int(x.lstrip("#")))]
             self.ui.send(("🗑 Удалила: " + ", ".join("#" + x.lstrip("#") for x in done)) if done else "Таких кадров нет.")
@@ -846,6 +869,15 @@ class Service:
         if not ids:
             self.ui.send("Этих кадров уже нет в медиатеке.")
             return
+        for i in ids:                       # без описания сценарист не поймёт, что на кадре — пробуем описать ещё раз
+            m = media.get(i)
+            if m and not m.get("info"):
+                try:
+                    media.describe(m)
+                except Exception as e:
+                    log.warning("describe before script #%s: %s", i, e)
+                    self.ui.send(f"⚠️ Кадр #{i} не описался ({str(e)[:200]}). Пишу сценарий по подписи — "
+                                 "в следующий раз добавь к видео пару слов, что на нём.")
         self.ui.send(f"🐆 Зерек смотрит кадры {', '.join('#' + str(i) for i in ids)} и придумывает вопрос… (около минуты)")
         pid = db.create("Ролик из кадров " + ", ".join("#" + str(i) for i in ids))
         try:
