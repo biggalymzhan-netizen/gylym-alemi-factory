@@ -252,13 +252,16 @@ def _image_b64(m):
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def describe(m):
+def describe(m, author=False):
+    """author=True — автор только что поправила описание: её слова — правда о кадре."""
     from . import agent
     extra = ""
     if m["kind"] == "video":
         extra += f"Это ВИДЕО {m['dur']:.0f} с: три кадра в ряд — начало, середина, конец. Координаты объектов — по среднему кадру.\n"
     if m.get("caption"):
-        extra += f"Подпись автора: «{m['caption']}» — учти её.\n"
+        extra += (f"Автор точно знает, что на кадре: «{m['caption']}». Это правда, она важнее твоего впечатления: "
+                  "title и what должны говорить то же самое; не добавляй места, погоду и подробности, которых нет "
+                  "в подписи и которые не видно явно.\n")
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _image_b64(m)}},
                {"type": "text", "text": VISION_PROMPT.format(extra=extra)}]
     msgs = [{"role": "user", "content": content}]
@@ -274,6 +277,9 @@ def describe(m):
         info = agent.loose_json(text)
     if not isinstance(info, dict) or not (info.get("what") or info.get("title")):
         raise ValueError("пустое описание")
+    cap = (m.get("caption") or "").strip()
+    if author and cap and len(cap.split()) <= 8:        # короткая подпись автора и есть название кадра
+        info["title"] = cap[0].upper() + cap[1:]
     update(m["id"], info=info)
     return info
 

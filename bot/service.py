@@ -749,23 +749,36 @@ class Service:
     def media_for_msg(self, msg_id):
         return db.kv_get(f"media_msg_{msg_id}") if msg_id else None
 
+    YES = ("да", "ага", "ок", "окей", "ok", "okay", "верно", "все верно", "всё верно", "правильно", "точно", "так",
+           "хорошо", "отлично", "супер", "норм", "нормально", "иә", "иа", "дұрыс", "жарайды", "👍", "✅", "+", "да верно",
+           "да, верно", "да правильно", "да, правильно", "все так", "всё так")
+
+    def _batch_for(self, ids):
+        """Кнопка «🎬 Ролик из этих кадров» для любых кадров (создаём пачку на лету)."""
+        n = (db.kv_get("mbatch_n", 0) or 0) + 1
+        db.kv_set("mbatch_n", n)
+        db.kv_set(f"mbatch_{n}", list(ids))
+        return kb([("🎬 Ролик из этих кадров", f"a|frommedia|{n}")])
+
     def media_note(self, msg_id, text):
-        """Гала ответила на сообщение о кадре: «это метель, а не туман» → подпись к кадру, Claude смотрит заново."""
+        """Гала ответила на сообщение о кадре: «это метель, а не туман» → её слова — главное о кадре, Claude смотрит заново.
+        «Да», «верно», «👍» — это согласие: ничего не меняем."""
         import re as _re
         ids = self.media_for_msg(msg_id) or []
         nums = [int(x) for x in _re.findall(r"#(\d+)", text)]
         if nums:
             ids = [i for i in nums if media.get(i)]
             text = _re.sub(r"#\d+", "", text).strip(" ,.:—-")
-        if not ids or not text:
-            self.ui.send("Напиши, что на кадре, ответом на сообщение о нём (например: «метель на трассе»).")
+        if not ids:
+            return
+        clean = text.strip().lower().strip(" .!)")
+        if not clean or clean in self.YES:
+            self.ui.send("👍 Хорошо, кадр описан верно.", self._batch_for(ids))
             return
         for i in ids:
-            m = media.get(i)
-            if m:
-                note = (m.get("caption") or "").strip()
-                media.update(i, caption=(note + "; " + text).strip("; ") if note else text)
-        self.describe_again(ids, head="📷 Учла подпись и описала заново:")
+            if media.get(i):
+                media.update(i, caption=text.strip())        # последняя подпись — главная (не копим «да; ок; …»)
+        self.describe_again(ids, head="📷 Поправила:", note=True)
 
     def _media_worker(self):
         import time as _t
@@ -814,7 +827,7 @@ class Service:
                 return
         self.media_batch.append(m["id"])
 
-    def describe_again(self, ids, head="📷 Описала:"):
+    def describe_again(self, ids, head="📷 Описала:", note=False):
         """Повторно описать кадры (если в первый раз Claude не справился или автор дала подпись)."""
         done, failed = [], []
         for i in ids:
@@ -822,14 +835,15 @@ class Service:
             if not m:
                 continue
             try:
-                media.describe(m)
+                media.describe(m, author=note)
                 done.append(media.short(media.get(i)))
             except Exception as e:
                 log.warning("describe again #%s: %s", i, traceback.format_exc())
                 failed.append(f"#{i}: {str(e)[:200]}")
+        ok_ids = [i for i in ids if media.get(i)]
         mid = self.ui.send((head + "\n" + "\n".join("• " + d for d in done) if done else "") +
-                           ("\n⚠️ Не получилось:\n" + "\n".join(failed) if failed else "") +
-                           "\n\nНе так? Ответь на это сообщение, что на кадре, — учту.")
+                           ("\n⚠️ Не получилось:\n" + "\n".join(failed) if failed else ""),
+                           self._batch_for(ok_ids) if done else None)
         self._remember_msg(mid, ids)
 
     def _flush_media(self):
