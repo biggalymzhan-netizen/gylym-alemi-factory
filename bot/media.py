@@ -265,16 +265,10 @@ def describe(m, author=False):
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _image_b64(m)}},
                {"type": "text", "text": VISION_PROMPT.format(extra=extra)}]
     msgs = [{"role": "user", "content": content}]
-    text = agent.call_claude(msgs, system="Ты внимательный фоторедактор. Отвечаешь только JSON.", max_tokens=1500)
     try:
-        info = agent.loose_json(text)
-    except ValueError as e:
-        # вторая попытка: тот же ответ, но корректным JSON (картинку заново не смотрит)
-        msgs += [{"role": "assistant", "content": text.strip() or "…"},
-                 {"role": "user", "content": f"Это невалидный JSON ({e}). Повтори тот же ответ строго валидным JSON, "
-                                             "надписи и цитаты — только «ёлочками»."}]
-        text = agent.call_claude(msgs, system="Ты внимательный фоторедактор. Отвечаешь только JSON.", max_tokens=1500)
-        info = agent.loose_json(text)
+        info = agent.call_claude_json(msgs, system="Ты внимательный фоторедактор.", max_tokens=2000)
+    except Exception:          # сбой сети или перегрузка — ещё одна попытка
+        info = agent.call_claude_json(msgs, system="Ты внимательный фоторедактор.", max_tokens=2000)
     if not isinstance(info, dict) or not (info.get("what") or info.get("title")):
         raise ValueError("пустое описание")
     cap = (m.get("caption") or "").strip()

@@ -129,14 +129,43 @@ CAPS = _caps()
 SYSTEM = SYSTEM_TPL.replace("%CAPS%", CAPS).replace("%EMOTIONS%", ", ".join(EMOTIONS))
 
 
-def call_claude(messages, system=SYSTEM, max_tokens=4000):
-    r = requests.post("https://api.anthropic.com/v1/messages", timeout=180, headers={
+MODELS = {"sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+
+
+def script_model():
+    """Модель сценариста: /модель в боте (по умолчанию — из .env)."""
+    try:
+        from . import db
+        return db.kv_get("agent_model") or C.AGENT_MODEL
+    except Exception:
+        return C.AGENT_MODEL
+
+
+def _post(payload):
+    r = requests.post("https://api.anthropic.com/v1/messages", timeout=300, headers={
         "x-api-key": C.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json={"model": C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages})
+        json=payload)
     data = r.json()
     if r.status_code != 200:
         raise RuntimeError(f"Claude {r.status_code}: {data.get('error', {}).get('message', r.text[:300])}")
+    return data
+
+
+def call_claude(messages, system=SYSTEM, max_tokens=4000, model=None):
+    data = _post({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages})
     return "".join(c.get("text", "") for c in data["content"] if c.get("type") == "text")
+
+
+def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None):
+    """Ответ через «инструмент»: API сам гарантирует правильный JSON (никаких сломанных кавычек)."""
+    tool = {"name": "answer", "description": "Весь ответ — в параметрах этого инструмента, строго в формате из инструкции.",
+            "input_schema": {"type": "object"}}
+    data = _post({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages,
+                  "tools": [tool], "tool_choice": {"type": "tool", "name": "answer"}})
+    for c in data["content"]:
+        if c.get("type") == "tool_use" and isinstance(c.get("input"), dict):
+            return c["input"]
+    return loose_json("".join(c.get("text", "") for c in data["content"] if c.get("type") == "text"))
 
 
 def loose_json(text):
@@ -165,14 +194,14 @@ RETRY_JSON = ("Ответ должен быть ТОЛЬКО валидным JS
 
 
 def ask_script(messages):
-    """Сценарий от агента; если ответ не JSON — одна повторная попытка с напоминанием формата."""
-    text = call_claude(messages, system=system())
+    """Сценарий от агента в гарантированно правильном JSON; если в нём нет сцен — одна повторная попытка."""
+    obj = call_claude_json(messages, system=system(), model=script_model())
     try:
-        return parse_script(text)
+        return parse_script(obj)
     except (ValueError, json.JSONDecodeError) as e:
-        retry = list(messages) + [{"role": "assistant", "content": text.strip() or "…"},
+        retry = list(messages) + [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:6000] or "…"},
                                   {"role": "user", "content": f"{RETRY_JSON} (Ошибка: {e})"}]
-        return parse_script(call_claude(retry, system=system()))
+        return parse_script(call_claude_json(retry, system=system(), model=script_model()))
 
 
 KNOWN_PARAMS = {
@@ -237,7 +266,7 @@ def _check_scene(p, s, n):
 
 
 def parse_script(text):
-    s = _json_block(text)
+    s = text if isinstance(text, dict) else _json_block(text)
     if not s.get("scenes"):
         raise ValueError("В сценарии нет сцен")
     fix = lambda o: o if o is not None and obj_ok(str(o)) else "question"

@@ -1021,6 +1021,20 @@ class Service:
         db.kv_set(f"shots_{pid}", {})
         self.revise(pid, req, mode="preview", auto=True)
 
+    def set_model(self, arg=""):
+        """/модель fable — сценарии пишет другая модель Claude (без правки .env)."""
+        a = arg.strip().lower()
+        if a in agent.MODELS:
+            db.kv_set("agent_model", agent.MODELS[a])
+        elif a in ("сброс", "reset", "default"):
+            db.kv_set("agent_model", None)
+        elif a:
+            self.ui.send("Модели: sonnet, opus, fable. Например: /модель fable")
+            return
+        cur = agent.script_model()
+        self.ui.send(f"🧠 Сценарии пишет: {cur}.\n/модель sonnet — по умолчанию, дешевле; /модель opus; "
+                     "/модель fable — самая сильная и самая дорогая. Описание кадров и контролёр не меняются.")
+
     # ---------------- МУЗЫКА (/музыка) ----------------
     def on_music(self, file_id, name, ext, size=0):
         if size and size > media.MAX_TG:
