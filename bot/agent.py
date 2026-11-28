@@ -156,12 +156,12 @@ def call_claude(messages, system=SYSTEM, max_tokens=4000, model=None):
     return "".join(c.get("text", "") for c in data["content"] if c.get("type") == "text")
 
 
-def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None):
+def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None, schema=None):
     """Ответ через «инструмент» answer: его параметры API отдаёт готовым JSON (никаких сломанных кавычек).
     Новые модели не дают «заставить» вызвать инструмент, поэтому просим словами; ответил текстом — разбираем текст,
     не вышло — одна повторная просьба."""
     tool = {"name": "answer", "description": "Весь ответ — в параметрах этого инструмента, строго в формате из инструкции.",
-            "input_schema": {"type": "object"}}
+            "input_schema": schema or {"type": "object"}}
     sys2 = system + "\n\nОТВЕТ ДАЙ ТОЛЬКО ВЫЗОВОМ ИНСТРУМЕНТА answer: весь JSON — в его параметрах, без текста вокруг."
 
     def ask(msgs):

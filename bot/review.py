@@ -5,6 +5,7 @@
    возвращает замечания со ссылкой на сцену и готовой формулировкой правки.
 """
 import base64
+import logging
 import json
 import re
 import os
@@ -178,13 +179,57 @@ def ai_review(video, script, tech):
         {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
     ]
     msgs = [{"role": "user", "content": content}]
-    # ответ через инструмент answer (готовый JSON), при тексте — разбор и одна повторная просьба
-    res = agent.call_claude_json(msgs, system=_review_system(), max_tokens=3000)
-    if not isinstance(res, dict) or res.get("verdict") not in ("ok", "fix"):
-        raise ValueError("ответ не по форме")
-    res.setdefault("issues", [])
-    res["issues"] = [i for i in res["issues"] if isinstance(i, dict)]
-    return res
+    # ответ через инструмент answer с точной схемой; при тексте — разбор и одна повторная просьба
+    raw = agent.call_claude_json(msgs, system=_review_system(), max_tokens=3000, schema=REVIEW_SCHEMA)
+    return _normalize(raw)
+
+
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "verdict": {"type": "string", "enum": ["ok", "fix"]},
+        "summary": {"type": "string"},
+        "issues": {"type": "array", "items": {"type": "object", "properties": {
+            "scene": {"type": "integer"}, "level": {"type": "string", "enum": ["важно", "мелочь"]},
+            "problem": {"type": "string"}, "fix": {"type": "string"}},
+            "required": ["scene", "level", "problem", "fix"]}},
+    },
+    "required": ["verdict", "summary", "issues"],
+}
+
+
+def _normalize(raw):
+    """Приводим ответ ИИ к виду {verdict, summary, issues}. Терпим обёртки и мелкие отличия."""
+    shape = type(raw).__name__
+    for _ in range(3):                      # {"answer": {...}} / {"json": "{...}"} / строка с JSON
+        if isinstance(raw, str):
+            raw = agent.loose_json(raw)
+        elif isinstance(raw, dict) and "verdict" not in raw and "issues" not in raw and len(raw) == 1:
+            raw = next(iter(raw.values()))
+        else:
+            break
+    if not isinstance(raw, dict):
+        raise ValueError(f"ответ не по форме: {shape}")
+    issues = raw.get("issues") or raw.get("замечания") or []
+    if isinstance(issues, str):
+        issues = agent.loose_json("{\"x\": " + issues + "}")["x"] if issues.strip().startswith("[") else []
+    out = []
+    for i in issues if isinstance(issues, list) else []:
+        if not isinstance(i, dict):
+            continue
+        try:
+            sc = int(str(i.get("scene", "")).strip() or 0) or None
+        except ValueError:
+            sc = None
+        lvl = str(i.get("level", "важно")).lower()
+        out.append({"scene": sc, "level": "мелочь" if "мел" in lvl or "minor" in lvl else "важно",
+                    "problem": str(i.get("problem", "")), "fix": str(i.get("fix", "") or "")})
+    v = str(raw.get("verdict", "")).lower()
+    if v not in ("ok", "fix"):
+        if not raw.get("issues") and "verdict" not in raw and "summary" not in raw:
+            raise ValueError("ответ не по форме: ключи " + ", ".join(list(raw)[:5]))
+        v = "fix" if any(i["level"] == "важно" for i in out) else "ok"
+    return {"verdict": v, "summary": str(raw.get("summary", "")), "issues": out}
 
 
 def _parse_json(text):
@@ -210,6 +255,7 @@ def review(video, script, job=None, use_ai=True, warnings=None):
         try:
             res = ai_review(video, script, tech)
         except Exception as e:
+            logging.getLogger("review").warning("ai_review: %s", e)
             res = {"verdict": "fix" if tech else "ok", "summary": "", "issues": [], "ai_failed": str(e)[:150]}
     # технические замечания всегда показываем, даже если ИИ их не упомянул.
     # Длина ролика зависит от текста, а не от анимации, — это «мелочь» (автопилот её не исправит).
