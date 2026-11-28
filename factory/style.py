@@ -6,6 +6,7 @@ from . import look as _look
 
 LOOK = _look.load()          # общие настройки вида (/вид в боте)
 MOTION = float(LOOK["motion"])
+PHOTO = {"on": False}        # сцена поверх реального кадра: текстам — тёмная обводка, Зереку — белая
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
@@ -79,18 +80,25 @@ def starfield(n=None, seed=1):
     return stars
 
 
+def photo_safe(t):
+    """На реальном кадре текст читается плохо — даём ему тёмную обводку под буквами."""
+    if PHOTO["on"]:
+        t.set_stroke(INK, width=max(6, t.height * 9), opacity=0.92, background=True)
+    return t
+
+
 def title_text(s, size=78, color=WHITE, max_w=8.0):
     t = Text(s, font=FONT, weight=BOLD, font_size=size, color=color)
     if t.width > max_w:
         t.scale_to_fit_width(max_w)
-    return t
+    return photo_safe(t)
 
 
 def label_text(s, size=46, color=WHITE, max_w=3.9):
     t = Text(s, font=FONT, weight=BOLD, font_size=size, color=color)
     if t.width > max_w:
         t.scale_to_fit_width(max_w)
-    return t
+    return photo_safe(t)
 
 
 def bob(mob, amp=0.08, speed=1.6, phase=0.0):

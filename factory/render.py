@@ -74,29 +74,58 @@ def clean_audio(src, dst, tempo=TEMPO):
                     "-ar", "44100", "-ac", "1", dst], check=True)
 
 
+def has_audio(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                          "-of", "csv=p=0", path], capture_output=True, text=True).stdout
+    return bool(out.strip())
+
+
 def add_music(video, out, music, volume=None):
     """Тихая музыка под голосом; при речи музыка автоматически приглушается."""
     volume = _L["music_volume"] if volume is None else volume
     d = duration(video)
-    fc = (f"[0:a]asplit=2[v1][v2];"
-          f"[1:a]volume={volume},afade=t=in:d=1,afade=t=out:st={max(0, d - 2):.2f}:d=2[m];"
-          f"[m][v1]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=400[md];"
-          f"[v2][md]amix=inputs=2:duration=first:normalize=0[a]")
+    fade = f"volume={volume},afade=t=in:d=1,afade=t=out:st={max(0, d - 2):.2f}:d=2"
+    if has_audio(video):
+        fc = (f"[0:a]apad=whole_dur={d:.2f},asplit=2[v1][v2];"      # звук короче видео — дополняем тишиной
+              f"[1:a]{fade}[m];"
+              f"[m][v1]sidechaincompress=threshold=0.03:ratio=6:attack=30:release=400[md];"
+              f"[v2][md]amix=inputs=2:duration=first:normalize=0[a]")
+    else:                      # в ролике нет звука совсем — только музыка
+        fc = f"[1:a]{fade},atrim=0:{d:.2f}[a]"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video, "-stream_loop", "-1", "-i", music,
                     "-filter_complex", fc, "-map", "0:v", "-map", "[a]", "-c:v", "copy",
                     "-c:a", "aac", "-b:a", "160k", "-shortest", out], check=True)
 
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MUSIC_EXT = (".mp3", ".m4a", ".ogg", ".oga", ".wav", ".aac", ".flac", ".opus")
+
+
+def music_files():
+    """Своя музыка канала (assets/music) + музыка, которую Гала прислала боту (data/music)."""
+    import glob
+    data = os.environ.get("DATA_DIR") or os.path.join(ROOT, "data")
+    out = []
+    for d in (os.path.join(ROOT, "assets", "music"), os.path.join(data, "music")):
+        out += sorted(f for f in glob.glob(os.path.join(d, "*")) if f.lower().endswith(MUSIC_EXT))
+    return out
+
+
 def pick_music(job):
-    import glob, random
-    files = sorted(glob.glob("assets/music*.mp3") + glob.glob("assets/music/*.mp3"))
-    if job.get("music") == "none" or not files or _L["music_volume"] <= 0:
+    import random
+    files = music_files()
+    want = str(job.get("music") or "auto").strip().lower()
+    if want in ("none", "нет", "off") or not files or _L["music_volume"] <= 0:
         return None
-    if job.get("music"):
+    if want not in ("auto", ""):
         for f in files:
-            if job["music"] in os.path.basename(f):
+            if os.path.splitext(os.path.basename(f))[0].lower() == want:
                 return f
-    return random.Random(job.get("title", "")).choice(files)
+        for f in files:
+            if want in os.path.basename(f).lower():
+                return f
+    own = [f for f in files if os.sep + "assets" + os.sep in f] or files
+    return random.Random(job.get("title", "")).choice(own)
 
 
 def duration(path):
@@ -122,6 +151,13 @@ def prepare(job):
         else:
             # без голоса: длительность по длине текста (для тестов)
             sc["dur"] = sc.get("dur") or round(1.2 + 0.075 * len(sc.get("sub", "")), 2)
+        # рот Зерека: по громкости записанного голоса, а в превью — по слогам текста
+        try:
+            from factory import talk
+            sc["mouth"] = (talk.envelope_from_audio(sc["audio"]) if sc.get("audio")
+                           else talk.envelope_from_text(sc.get("sub", ""), float(sc["dur"])))
+        except Exception as e:
+            print("mouth:", e)
     path = f"{BUILD}/job.json"
     json.dump(job, open(path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     return path
@@ -134,7 +170,7 @@ def render(job_path, quality):
     os.environ["JOB_FILE"] = job_path
     opts = {"pixel_width": w, "pixel_height": h, "frame_width": 9, "frame_height": 16,
             "frame_rate": 30, "media_dir": f"{BUILD}/media", "output_file": "short",
-            "disable_caching": False, "verbosity": "WARNING", "progress_bar": "none"}
+            "disable_caching": True, "verbosity": "WARNING", "progress_bar": "none"}
     with tempconfig(opts):
         from factory.scenes import Short
         sc = Short()

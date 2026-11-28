@@ -15,6 +15,8 @@ import json
 import os
 from .style import *
 from . import objects as OBJ
+from . import media as MEDIA
+from . import talk as TALK
 
 register_fonts()
 WARNINGS = []          # что завод не понял в сценарии — бот покажет автору и добавит в /дорисовать
@@ -25,11 +27,42 @@ def warn(msg):
         WARNINGS.append(msg)
 
 
+def _sticker(svg, height):
+    """Белая обводка по контуру — Зерек как наклейка поверх реального кадра."""
+    o = svg.copy()
+    for m in o.family_members_with_points():
+        m.set_fill(WHITE, opacity=1).set_stroke(WHITE, width=4.6 * height, opacity=1)
+    return o
+
+
+def _shadow(svg, height):
+    """Мягкая тень: несколько тёмных слоёв всё шире и прозрачнее."""
+    g = VGroup()
+    for w, op in ((1.5, 0.16), (3.5, 0.12), (6.0, 0.09), (9.0, 0.07), (12.5, 0.05)):
+        c = svg.copy()
+        for m in c.family_members_with_points():
+            m.set_fill(BLACK, opacity=0.0).set_stroke(BLACK, width=w * height, opacity=op)
+        g.add(c)
+    core = svg.copy()
+    for m in core.family_members_with_points():
+        m.set_fill(BLACK, opacity=0.3).set_stroke(width=0)
+    g.add(core)
+    g.shift(RIGHT * 0.05 * height + DOWN * 0.07 * height)
+    return g
+
+
 def zerek(emotion="happy", height=4.5):
+    """Зерек нужной эмоции. Говорит (рот в такт голосу), а поверх реального кадра — с обводкой или тенью."""
     path = os.path.join(ASSETS, f"zerek_{emotion}.svg")
     if not os.path.exists(path):
-        path = os.path.join(ASSETS, "zerek_happy.svg")
-    return SVGMobject(path).scale_to_fit_height(height)
+        emotion, path = "happy", os.path.join(ASSETS, "zerek_happy.svg")
+    svg = SVGMobject(path).scale_to_fit_height(height)
+    style = LOOK.get("photo_zerek", "outline") if PHOTO["on"] else "none"
+    back = _sticker(svg, height) if style == "outline" else _shadow(svg, height) if style == "shadow" else None
+    TALK.attach(svg, emotion, path, float(LOOK.get("talk", 1.0)))
+    z = VGroup(back, svg) if back is not None else svg
+    z.base_h = height
+    return z
 
 
 def ushkyn(height=1.2):
@@ -42,7 +75,11 @@ def wrap_text(s, max_chars=20, size=58, color=WHITE, max_w=8.0):
     t = Text("\n".join(lines), font=FONT, weight=BOLD, font_size=size, color=color, line_spacing=0.9)
     if t.width > max_w:
         t.scale_to_fit_width(max_w)
-    return t
+    try:
+        dark = ManimColor(color).to_hex().upper() == ManimColor(INK).to_hex().upper()
+    except Exception:
+        dark = False
+    return t if dark else photo_safe(t)
 
 
 def obj_with_label(name, label, scale=1.0, size=46, max_w=3.9):
@@ -708,24 +745,66 @@ def t_fallback(s, p, dur):
     return VGroup(z, q), 0.5
 
 
+FOOTAGE = {"bg": None}      # реальный кадр на весь экран в текущей сцене (для меток "mark": "bg")
+
+
+def footage_params(name, p):
+    """Шаблон поверх реального кадра: большой Зерек и крупные предметы закрыли бы фото —
+    собираем ту же мысль конструктором: Зерек в углу, текст сверху."""
+    emo = p.get("emotion")
+    items = []
+    if name == "hook":
+        if p.get("title"):
+            items.append({"id": "t", "text": p["title"], "style": "title", "pos": "top"})
+        emo = emo or "thinking"
+    elif name == "fact":
+        items.append({"id": "e", "text": p.get("exclaim", "Ойпырмай!"), "style": "big", "color": "sun", "pos": "top"})
+        if p.get("text"):
+            items.append({"id": "c", "text": p["text"], "style": "card", "pos": [0.5, 0.55], "appear": "30%"})
+        emo = emo or "surprised"
+    elif name == "outro":
+        items.append({"id": "t", "text": "Ғылым әлемі", "style": "title", "pos": "top"})
+        items.append({"id": "b", "text": p.get("text", "Жазыл!"), "style": "card", "pos": [0.5, 0.5]})
+        emo = emo or "aha"
+    else:
+        warn(f"сцена {p.get('_scene')}: шаблон «{name}» поверх реального кадра упрощён (Зерек в углу)")
+    return {"zerek": {"emotion": emo or "happy", "pos": "corner"}, "items": items, "actions": [],
+            "_sub": p.get("_sub", ""), "_scene": p.get("_scene")}
+
+
 class Short(Scene):
     def construct(self):
         job = json.load(open(os.environ.get("JOB_FILE", "build/job.json"), encoding="utf-8"))
+        MEDIA.LIB.update({str(k): v for k, v in (job.get("media_files") or {}).items()})
         bg, stars = gradient_bg(), starfield()
         self.add(bg, stars)
         for i, sc in enumerate(job["scenes"]):
             dur = float(sc.get("dur", 3))
             if sc.get("audio") and os.path.exists(sc["audio"]):
                 self.add_sound(sc["audio"])
-            sub = karaoke_subtitle(sc.get("sub", ""), dur) if sc.get("sub") else VGroup()
-            self.add_foreground_mobject(sub)
             name = sc.get("template")
-            fn = TEMPLATES.get(name, t_show)
-            if name not in TEMPLATES:
-                warn(f"сцена {i + 1}: нет шаблона «{name}» — показал как «show»")
             params = dict(sc.get("params") or {})
             params["_sub"] = sc.get("sub", "")
             params["_scene"] = i + 1
+            # реальный кадр на весь экран — под всем остальным
+            PHOTO["on"], FOOTAGE["bg"] = False, None
+            if sc.get("media"):
+                spec = sc["media"] if isinstance(sc["media"], dict) else {"id": sc["media"]}
+                try:
+                    f = MEDIA.FullFootage(spec.get("id"), dur=dur + 0.8, move=spec.get("move", "auto"),
+                                          focus=spec.get("focus"), start=float(spec.get("from", 0) or 0))
+                    self.add(f, MEDIA.vignette())
+                    PHOTO["on"], FOOTAGE["bg"] = True, f
+                    if name != "scene":
+                        params, name = footage_params(name, params), "scene"
+                except Exception as e:
+                    warn(f"сцена {i + 1}: кадр {spec.get('id')} не показался ({e})")
+            sub = karaoke_subtitle(sc.get("sub", ""), dur) if sc.get("sub") else VGroup()
+            self.add_foreground_mobject(sub)
+            TALK.scene_start(self, sc.get("mouth") or TALK.envelope_from_text(sc.get("sub", ""), dur))
+            fn = TEMPLATES.get(name, t_show)
+            if name not in TEMPLATES:
+                warn(f"сцена {i + 1}: нет шаблона «{name}» — показал как «show»")
             t0 = self.renderer.time
             before = set(map(id, self.mobjects))
             try:
@@ -739,6 +818,7 @@ class Short(Scene):
                 t_fallback(self, params, dur)
             used = self.renderer.time - t0          # сколько секунд реально заняла анимация
             self.wait(max(0.1, dur - used))
+            TALK.scene_end()                        # рот закрыть до перехода
             # убираем всё, что появилось в сцене (кроме фона и звёзд)
             rest = [m for m in list(self.mobjects) + list(self.foreground_mobjects) if m is not bg and m is not stars]
             for m in rest:
@@ -755,6 +835,8 @@ class Short(Scene):
                     TRANSITIONS[kind](_Speed(self), rest)
             self.remove(*rest)
             self.foreground_mobjects = []
+            MEDIA.close_all()
+            PHOTO["on"], FOOTAGE["bg"] = False, None
         self.wait(0.3)
         try:
             out = os.path.join(os.environ.get("BUILD_DIR", "build"), "warnings.json")

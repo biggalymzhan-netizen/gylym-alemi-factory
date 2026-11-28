@@ -14,7 +14,7 @@ import sys
 import threading
 import traceback
 
-from . import agent, config as C, db, ideas, review, sheets
+from . import agent, config as C, db, ideas, media, publish, review, sheets
 from factory import look as LOOK
 
 LOOK_FILE = os.path.join(C.DATA, "look.json")
@@ -34,7 +34,7 @@ def review_buttons(pid):
 
 def approved_buttons(pid):
     return kb([("🎙 Записать сейчас", f"a|rec|{pid}"), ("👀 Превью", f"a|preview|{pid}")],
-              [("⏳ Позже (/запись — всё сразу)", f"a|later|{pid}")])
+              [("📷 Кадры", f"a|shots|{pid}"), ("⏳ Позже (/запись)", f"a|later|{pid}")])
 
 
 class Service:
@@ -44,8 +44,12 @@ class Service:
         self.queued = set()          # (pid, kind) уже в очереди — второй раз не ставим
         self.active = None           # что собирается прямо сейчас
         self.lock = threading.RLock()
+        self.media_q = queue.Queue()
+        self.media_batch = []
         db.init()
+        media.init()
         threading.Thread(target=self._render_worker, daemon=True).start()
+        threading.Thread(target=self._media_worker, daemon=True).start()
         # недособранные после перезапуска — снова в очередь
         for p in db.list_stage("voiced", "rendering"):
             db.update(p["id"], stage="voiced")
@@ -87,7 +91,7 @@ class Service:
         self.ui.send("🎨 Объекты, которых не хватало агенту (дорисовать в следующее обновление):\n" +
                      ("\n".join(f"• {m}" for m in have) if have else "пока пусто"))
 
-    def revise(self, pid, request, mode="script"):
+    def revise(self, pid, request, mode="script", auto=False):
         """Правка ответом. mode: 'script' — на сценарий, 'preview'/'video' — правка анимации."""
         p = db.get(pid)
         if p and p["stage"] == "rendering":
@@ -133,7 +137,7 @@ class Service:
             return
         if visual:
             db.kv_set(f"last_remark_{pid}", request)
-            if not request.startswith("Исправь по замечаниям контролёра"):
+            if not auto and not request.startswith("Исправь по замечаниям контролёра"):
                 self.ui.send("📌 Если это пожелание для ВСЕХ роликов — запомню как правило, и повторять его не придётся.",
                              kb([("📌 Сделать правилом", f"a|rule|{pid}")]))
             self.preview(pid)
@@ -388,19 +392,32 @@ class Service:
                     d["dur"] = round(0.5 + rate * len(sc["voice"]), 2)
             if sc.get("transition"):
                 d["transition"] = sc["transition"]
+            if sc.get("media"):
+                d["media"] = sc["media"]
             scenes.append(d)
         title = p["script"]["title"]
+        files = media.media_files(media.ids_in_script(p["script"]))
+        music = self.music_for(p)
         if preview:
             # превью не отправляет видео само: сначала его проверит контролёр (и автопилот, если включён)
-            return {"title": title, "chat_id": "", "quality": "draft", "music": "none",
-                    "quiet": True, "scenes": scenes}
+            return {"title": title, "chat_id": "", "quality": "draft", "music": music,
+                    "quiet": True, "scenes": scenes, "media_files": files}
         return {"title": title, "chat_id": C.TELEGRAM_CHAT_ID, "quality": "final", "scenes": scenes,
+                "media_files": files, "music": music,
                 "caption": f"✅ #{pid} «{title}» — финал 1080p.\n"
                            "🎨 Правка анимации — ответь на это видео текстом (голос сохранится).",
                 "reply_markup": {"inline_keyboard": [
-                    [{"text": "📺 Текст для YouTube", "callback_data": f"a|meta|{pid}"},
-                     {"text": "✅ Опубликовано", "callback_data": f"a|pub|{pid}"}],
-                    [{"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{pid}"}]]}}
+                    [{"text": "📤 Публикация", "callback_data": f"a|pubpack|{pid}"},
+                     {"text": "📷 Кадры", "callback_data": f"a|shots|{pid}"}],
+                    [{"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{pid}"},
+                     {"text": "✅ Опубликовано", "callback_data": f"a|pub|{pid}"}]]}}
+
+    def music_for(self, p):
+        """Музыка ролика: выбранная по умолчанию (/музыка) или настроение, которое выбрал сценарист."""
+        default = db.kv_get("music_default", "auto") or "auto"
+        if default != "auto":
+            return default
+        return (p.get("script") or {}).get("music") or "auto"
 
     def _speech_rate(self):
         """Секунд на символ по уже записанным фразам (после ускорения и обрезки пауз ≈ ×0.88)."""
@@ -489,6 +506,7 @@ class Service:
             shutil.rmtree(work, ignore_errors=True)
         elif ok:
             db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
+            media.mark_used(media.ids_in_script(p["script"]), pid)
             self.check_video(pid, out, job_done, kind, warnings)
             shutil.rmtree(work, ignore_errors=True)
         else:
@@ -713,6 +731,315 @@ class Service:
         row = sheets.add_idea(topic, rel, comp)
         self.ui.send(f"✅ В трекере: «{topic}»\n\n{comp}\n\nОценка:\n{rel}",
                      kb([("🎬 Сделать Shorts", f"a|new|{row}")]))
+
+    # ---------------- МЕДИАТЕКА (/кадры) ----------------
+    def on_media(self, kind, file_id, ext, size=0, caption="", reply_to=None):
+        """Фото/видео от Галы: скачать, описать глазами Claude, положить в медиатеку (по очереди, в фоне)."""
+        if size and size > media.MAX_TG:
+            self.ui.send(f"⚠️ Файл {size / 1e6:.0f} МБ — Telegram не даёт боту скачать больше 20 МБ.\n"
+                         "Видео: обрежь до 5–15 секунд или отправь обычным видео (не файлом) — Telegram его сожмёт.")
+            return
+        self.media_q.put((kind, file_id, ext, caption or "", reply_to))
+
+    def _media_worker(self):
+        import time as _t
+        while True:
+            item = self.media_q.get()
+            try:
+                self._media_one(*item)
+            except Exception as e:
+                log.error(traceback.format_exc())
+                self.ui.send(f"⚠️ Кадр не сохранился: {e}")
+            finally:
+                self.media_q.task_done()
+            if self.media_q.empty():
+                _t.sleep(2)
+                if self.media_q.empty():
+                    self._flush_media()
+
+    def _media_one(self, kind, file_id, ext, caption, reply_to):
+        try:
+            m = media.ingest(file_id, kind, ext, caption)
+        except Exception as e:
+            err = str(e)
+            if "too big" in err:
+                raise RuntimeError("файл больше 20 МБ — Telegram не отдаёт его боту. Видео покороче или обычным видео (не файлом).")
+            if ext in (".heic", ".heif"):
+                raise RuntimeError("фото в формате HEIC не открылось. Пришли его обычным фото (не файлом) или в iPhone: "
+                                   "Настройки → Камера → Форматы → «Наиболее совместимые».")
+            raise
+        try:
+            media.describe(m)
+            m = media.get(m["id"])
+        except Exception as e:
+            log.warning("describe #%s: %s", m["id"], e)
+        ask = db.kv_get(f"shot_ask_{reply_to}") if reply_to else None
+        if ask:
+            self._attach_shot(ask["pid"], ask["scene"], m)
+            return
+        if reply_to:
+            p, _ = db.by_any_msg(reply_to)
+            if p:
+                self._attach_shot(p["id"], None, m)
+                return
+        self.media_batch.append(m["id"])
+
+    def _flush_media(self):
+        ids, self.media_batch = self.media_batch, []
+        if not ids:
+            return
+        n = (db.kv_get("mbatch_n", 0) or 0) + 1
+        db.kv_set("mbatch_n", n)
+        db.kv_set(f"mbatch_{n}", ids)
+        lines = []
+        for i in ids:
+            m = media.get(i)
+            if not m:
+                continue
+            note = []
+            q = (m["info"] or {}).get("quality", "")
+            if q and q != "ок":
+                note.append(q)
+            if (m["info"] or {}).get("faces"):
+                note.append("крупно лица — лучше открыткой")
+            if m["kind"] == "video" and (m.get("dur") or 0) > 40:
+                note.append("длинное — возьму кусок")
+            lines.append("• " + media.short(m) + (f" ⚠️ {', '.join(note)}" if note else ""))
+        self.ui.send(f"📷 В медиатеке ({len(lines)}):\n" + "\n".join(lines) +
+                     "\n\nЗерек подхватит эти кадры, когда тема подойдёт. Или сразу:",
+                     kb([("🎬 Ролик из этих кадров", f"a|frommedia|{n}")]))
+
+    def media_list(self, arg=""):
+        parts = arg.split()
+        if parts and parts[0].lower() in ("удалить", "delete", "del") and len(parts) > 1:
+            done = [x for x in parts[1:] if x.lstrip("#").isdigit() and media.delete(int(x.lstrip("#")))]
+            self.ui.send(("🗑 Удалила: " + ", ".join("#" + x.lstrip("#") for x in done)) if done else "Таких кадров нет.")
+            return
+        if parts and parts[0].lstrip("#").isdigit():
+            m = media.get(int(parts[0].lstrip("#")))
+            if not m:
+                self.ui.send("Такого кадра нет.")
+                return
+            i = m["info"] or {}
+            self.ui.send(f"{media.short(m)}\n{i.get('what', '')}\n"
+                         + (f"Идеи: {'; '.join(i.get('ideas', [])[:3])}\n" if i.get("ideas") else "")
+                         + (f"Было в роликах: {', '.join('#' + str(x) for x in m['used'])}" if m["used"] else "Ещё не использован."))
+            return
+        items = media.recent(16)
+        if not items:
+            self.ui.send("📷 Медиатека пустая. Пришли боту фото или видео (можно с подписью) — я запомню.\n/памятка — как снимать.")
+            return
+        path = os.path.join(C.DATA, "contact.jpg")
+        try:
+            media.contact_sheet(items, path)
+            send_photo = getattr(self.ui, "photo", None)
+            if send_photo:
+                send_photo(path, "📷 Последние кадры")
+        except Exception as e:
+            log.warning("contact sheet: %s", e)
+        self.ui.send("📷 Медиатека (последние):\n" + "\n".join("• " + media.short(m) for m in items) +
+                     "\n\n/кадры 12 — подробно, /кадры удалить 12 — убрать.")
+
+    def new_from_media(self, n, hint=""):
+        ids = db.kv_get(f"mbatch_{n}") or []
+        ids = [i for i in ids if media.get(i)]
+        if not ids:
+            self.ui.send("Этих кадров уже нет в медиатеке.")
+            return
+        self.ui.send(f"🐆 Зерек смотрит кадры {', '.join('#' + str(i) for i in ids)} и придумывает вопрос… (около минуты)")
+        pid = db.create("Ролик из кадров " + ", ".join("#" + str(i) for i in ids))
+        try:
+            script, msgs = agent.write_from_media(ids, hint)
+        except Exception as e:
+            db.update(pid, stage="cancelled")
+            self.ui.send(f"⚠️ #{pid}: агент не справился: {e}")
+            return
+        row = None
+        try:
+            row = sheets.add_idea(script.get("title", "Ролик из кадров"), status="Сценарий")
+        except Exception as e:
+            log.warning("tracker: %s", e)
+        mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
+        db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid, topic=script.get("title", ""),
+                  row=row)
+        self._note_missing(script)
+
+    def shots(self, pid):
+        """«📷 Кадры»: по сообщению на сцену — Гала отвечает на него фото/видео."""
+        p = db.get(pid)
+        if not p or not p["script"]:
+            return
+        sc = p["script"]["scenes"]
+        try:
+            ideas_ = agent.shot_ideas(p["script"])
+        except Exception as e:
+            log.warning("shot ideas: %s", e)
+            ideas_ = []
+        ideas_ += [""] * (len(sc) - len(ideas_))
+        self.ui.send(f"📷 #{pid}: реальные кадры к сценам.\nОТВЕТЬ фото или видео на сообщение нужной сцены (можно несколько, "
+                     "можно номер из медиатеки, например «#12»). Где кадр не нужен — пропускай.\n"
+                     "Всё прислала — «✅ Встроить кадры».", kb([("✅ Встроить кадры", f"a|shotsapply|{pid}")]))
+        for i, s_ in enumerate(sc):
+            t = f"#{pid} · сцена {i + 1}/{len(sc)}\n«{s_['voice']}»\n" + (f"💡 {ideas_[i]}" if ideas_[i] else "(можно без кадра)")
+            mid = self.ui.send(t)
+            if mid:
+                db.kv_set(f"shot_ask_{mid}", {"pid": pid, "scene": i})
+
+    def shot_ask(self, msg_id):
+        return db.kv_get(f"shot_ask_{msg_id}")
+
+    def attach_existing(self, ask, text):
+        """Ответ «#12» на сообщение сцены — взять кадр из медиатеки."""
+        import re as _re
+        nums = [int(x) for x in _re.findall(r"#?(\d+)", text)]
+        if not nums:
+            self.ui.send("Чтобы взять кадр из медиатеки — ответь его номером, например «#12» (/кадры — список). "
+                         "Новое фото или видео — просто пришли ответом на это сообщение.")
+            return
+        got = [media.get(x) for x in nums]
+        got = [m for m in got if m]
+        if not got:
+            self.ui.send("Таких кадров нет в медиатеке. /кадры — список.")
+            return
+        for m in got:
+            self._attach_shot(ask["pid"], ask["scene"], m)
+
+    def _attach_shot(self, pid, scene, m):
+        sh = db.kv_get(f"shots_{pid}") or {"scenes": {}, "any": []}
+        if scene is None:
+            sh["any"].append(m["id"])
+            where = "агент сам выберет сцену"
+        else:
+            sh["scenes"].setdefault(str(scene), []).append(m["id"])
+            where = f"сцена {scene + 1}"
+        db.kv_set(f"shots_{pid}", sh)
+        self.ui.send(f"📷 {media.short(m)} → #{pid}, {where}.",
+                     kb([("✅ Встроить кадры", f"a|shotsapply|{pid}")]))
+
+    def apply_shots(self, pid):
+        sh = db.kv_get(f"shots_{pid}") or {}
+        parts, ids = [], []
+        for k in sorted((sh.get("scenes") or {}), key=int):
+            for i in sh["scenes"][k]:
+                parts.append(f"сцена {int(k) + 1} — кадр #{i}")
+                ids.append(i)
+        for i in sh.get("any") or []:
+            parts.append(f"кадр #{i} — в подходящую сцену")
+            ids.append(i)
+        if not parts:
+            self.ui.send("Кадров пока нет: ответь фото/видео на сообщение сцены.")
+            return
+        req = ("Встрой реальные кадры автора: " + "; ".join(parts) + ". Вертикальный кадр или «вау»-место — на весь "
+               "экран (поле media сцены), горизонтальный или когда рядом нужны стрелки/подписи — открыткой (элемент "
+               "media в конструкторе), можно метку mark на главном предмете. Текст фраз НЕ меняй.\nОписания кадров:\n"
+               + media.catalog(ids))
+        db.kv_set(f"shots_{pid}", {})
+        self.revise(pid, req, mode="preview", auto=True)
+
+    # ---------------- МУЗЫКА (/музыка) ----------------
+    def on_music(self, file_id, name, ext, size=0):
+        if size and size > media.MAX_TG:
+            self.ui.send("⚠️ Файл больше 20 МБ — бот не может его скачать.")
+            return
+        try:
+            nm, _ = media.save_music(file_id, name, ext)
+        except Exception as e:
+            self.ui.send(f"⚠️ Музыка не сохранилась: {e}")
+            return
+        self.ui.send(f"🎵 Сохранила музыку «{nm}».",
+                     kb([("✅ Для всех роликов", f"a|musdef|{nm[:40]}")]))
+
+    def music_menu(self, arg=""):
+        arg = arg.strip().lower()
+        own, hers = media.music_list()
+        if arg:
+            if arg in ("авто", "auto"):
+                db.kv_set("music_default", "auto")
+                self.ui.send("🎵 Музыку выбирает сценарист по настроению ролика.")
+            elif arg in ("нет", "none", "выкл", "off"):
+                db.kv_set("music_default", "none")
+                self.ui.send("🎵 Ролики без музыки. Вернуть: /музыка авто")
+            elif arg in own + hers:
+                db.kv_set("music_default", arg)
+                self.ui.send(f"🎵 Для всех роликов: «{arg}». Вернуть выбор по настроению: /музыка авто")
+            else:
+                self.ui.send("Такой музыки нет. /музыка — список.")
+            return
+        cur = db.kv_get("music_default", "auto") or "auto"
+        text = ("🎵 Музыка канала (своя, без авторских прав): " + ", ".join(own) +
+                ("\nТвоя: " + ", ".join(hers) if hers else "\nСвоей пока нет — пришли боту аудиофайл.") +
+                f"\n\nСейчас: {'по настроению ролика (выбирает сценарист)' if cur == 'auto' else cur}.\n"
+                "/музыка japan — для всех, /музыка авто, /музыка нет. Послушать — кнопкой:")
+        rows = [[(f"▶️ {x}", f"a|musplay|{x[:40]}") for x in (own + hers)[i:i + 3]] for i in range(0, len(own + hers), 3)]
+        self.ui.send(text, rows[:6])
+
+    def music_play(self, name):
+        path = media.music_path(name)
+        send_audio = getattr(self.ui, "audio", None)
+        if not path or not send_audio:
+            self.ui.send("Не нашла этот файл.")
+            return
+        send_audio(path, f"🎵 {name}", kb([("✅ Для всех роликов", f"a|musdef|{name[:40]}")]))
+
+    # ---------------- ПУБЛИКАЦИЯ ----------------
+    def pubpack(self, pid, day=None):
+        import datetime as _dt
+        p = db.get(pid)
+        if not p or p["stage"] not in ("ready", "published"):
+            self.ui.send("Публиковать можно готовый финал (после /запись и сборки).")
+            return
+        day = day or publish.day_of(pid) or publish.free_days(1)[0]
+        copy = getattr(self.ui, "copy", None)
+        if copy and p.get("video_msg_id"):
+            copy(p["video_msg_id"])
+        ymd = day.strftime("%Y%m%d")
+        self.ui.send(publish.package(p, day), kb([(f"✅ Запланировала на {day.strftime('%d.%m')}", f"a|sched|{pid}|{ymd}"),
+                                                  ("📅 Другой день", f"a|days|{pid}")]), html=True)
+
+    def pub_days(self, pid):
+        days = publish.free_days(6)
+        self.ui.send(f"#{pid}: выбери день (в {publish.PUB_HOUR}:00):",
+                     [[(publish.human(d), f"a|pubday|{pid}|{d.strftime('%Y%m%d')}")] for d in days])
+
+    def scheduled(self, pid, ymd):
+        import datetime as _dt
+        p = db.get(pid)
+        if not p:
+            return
+        day = _dt.datetime.strptime(ymd, "%Y%m%d").date()
+        publish.take(day, pid)
+        db.update(pid, stage="published")
+        sheets.set_status(p["row"], "Опубликовано")
+        nxt = publish.free_days(1)[0]
+        self.ui.send(f"🗓 #{pid} стоит на {publish.human(day)}, {publish.PUB_HOUR}:00. "
+                     f"Следующий свободный день: {publish.human(nxt)}.\n/расписание — весь план.")
+
+    def schedule(self, arg=""):
+        import datetime as _dt
+        import re as _re
+        a = arg.strip().lower()
+        m = _re.search(r"(\d{1,2})\.(\d{1,2})", a)
+        if a.startswith("с") and m:
+            today = publish.now().date()
+            d = _dt.date(today.year, int(m.group(2)), int(m.group(1)))
+            if d < today:
+                d = d.replace(year=today.year + 1)
+            db.kv_set("slots_from", d.isoformat())
+            self.ui.send(f"🗓 Новые ролики ставлю начиная с {publish.human(d)}.")
+        elif a in ("сброс", "reset"):
+            db.kv_set("slots_from", None)
+            self.ui.send("🗓 Ставлю с ближайшего свободного дня.")
+        elif a in ("все", "всё", "all"):
+            ready = db.list_stage("ready")
+            if not ready:
+                self.ui.send("Готовых финалов нет.")
+                return
+            days = publish.free_days(len(ready))
+            self.ui.send(f"📤 Пакеты для {len(ready)} готовых роликов — по одному в день, начиная с {publish.human(days[0])}.")
+            for p, d in zip(ready, days):
+                self.pubpack(p["id"], d)
+            return
+        self.ui.send(publish.schedule_text(), kb([("📤 Пакеты для всех готовых", "a|puball|0")]))
 
     def backup(self):
         """Копия базы проектов в Telegram (раз в неделю): на случай поломки сервера."""

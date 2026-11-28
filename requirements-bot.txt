@@ -3,3 +3,4 @@ python-telegram-bot[job-queue]>=22,<23
 gspread>=6
 python-dotenv
 requests
+pillow-heif

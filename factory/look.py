@@ -25,6 +25,10 @@ SPEC = {
     "bg_bottom": ("#1C2B6B", None, None, "цвет фона снизу (#RRGGBB)"),
     "voice_tempo": (1.06, 0.9, 1.2, "ускорение голоса (1 = как записано)"),
     "music_volume": (0.22, 0.0, 0.5, "громкость фоновой музыки (0 = без музыки)"),
+    "talk": (1.0, 0.0, 1.5, "как широко Зерек открывает рот, когда говорит (0 = молчит)"),
+    "photo_zerek": ("outline", None, None, "Зерек поверх реальных фото/видео: outline (белая обводка), shadow (мягкая тень) или none"),
+    "photo_move": (1.0, 0.0, 2.0, "плавный наезд/панорама по фото (0 = фото неподвижно)"),
+    "photo_dim": (0.35, 0.0, 0.7, "затемнение верха и низа реального кадра, чтобы читались субтитры"),
 }
 COLORS = {"sun": "#FFC94A", "warm": "#FF8A3D", "coral": "#FF7A59", "glow": "#6FD3FF", "green": "#4CC38A",
           "white": "#FFFFFF", "blue": "#5AB8FF", "pink": "#FF7AA8", "purple": "#A57BFF"}
@@ -67,6 +71,9 @@ def clean(d):
                 res[k] = str(v)
         elif k == "buddy_side":
             if str(v) in ("right", "left"):
+                res[k] = str(v)
+        elif k == "photo_zerek":
+            if str(v) in ("outline", "shadow", "none"):
                 res[k] = str(v)
     return res
 

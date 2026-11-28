@@ -47,11 +47,25 @@ def scene_at(starts, sec):
     return n + 1
 
 
+def footage_mask(job, n, fps):
+    """Кадры, где на весь экран реальное фото/видео: там «светло» и «медленно» — это нормально."""
+    m = np.zeros(n, dtype=bool)
+    scenes = (job or {}).get("scenes", [])
+    starts = scene_starts(job or {})
+    for i, sc in enumerate(scenes):
+        if sc.get("media"):
+            a = int(starts[i] * fps)
+            b = int((starts[i + 1] if i + 1 < len(starts) else starts[i] + float(sc.get("dur", 3)) + 0.5) * fps)
+            m[max(0, a):max(0, min(n, b + fps))] = True
+    return m
+
+
 def tech_checks(video, job=None, fps=4):
     """Список замечаний [(сцена|None, текст)]."""
     issues = []
     f = _frames(video, fps)
     starts = scene_starts(job or {})
+    real = footage_mask(job, len(f), fps)
     if len(f) < 2:
         return [(None, "Видео пустое или не читается.")]
     # верхние 2/3 кадра — зона картинки (без субтитров)
@@ -59,7 +73,7 @@ def tech_checks(video, job=None, fps=4):
     diff = np.abs(np.diff(pic, axis=0)).mean(axis=(1, 2))
     # покачивание и мерцание звёзд дают ~0.5–1.9; живые объекты/анимация — от ~2.5
     per_sec = np.array([diff[i:i + fps].mean() for i in range(0, len(diff), fps)])
-    still = np.repeat(per_sec < 2.0, fps)[: len(diff)]
+    still = np.repeat(per_sec < 2.0, fps)[: len(diff)] & ~real[1:len(diff) + 1]
     run = 0
     for i, s in enumerate(list(still) + [False]):
         if s:
@@ -70,11 +84,11 @@ def tech_checks(video, job=None, fps=4):
                 issues.append((scene_at(starts, a), f"картинка почти не двигается {a:.0f}–{b:.0f} с ({b - a:.0f} с)"))
             run = 0
     bright = f.mean(axis=(1, 2))
-    hot = np.where(bright > 170)[0]
+    hot = np.where((bright > 170) & ~real)[0]
     if len(hot) / fps >= 0.3:
         issues.append((scene_at(starts, hot[0] / fps),
                        f"почти белый экран ≈{len(hot) / fps:.1f} с (с {hot[0] / fps:.0f}-й секунды) — режет глаз"))
-    dark_empty = np.where(pic.std(axis=(1, 2)) < 6)[0]
+    dark_empty = np.where((pic.std(axis=(1, 2)) < 6) & ~real)[0]
     if len(dark_empty) / fps >= 2.0:          # короткие пустые моменты — это переходы
         issues.append((scene_at(starts, dark_empty[0] / fps),
                        f"пустой кадр ≈{len(dark_empty) / fps:.1f} с (с {dark_empty[0] / fps:.0f}-й секунды)"))
@@ -134,6 +148,8 @@ def _review_system():
   закрывает Зерека или субтитры; картинка стоит без движения дольше 5 секунд.
 - "мелочь": всё остальное (размеры, оттенки, вкус). Мелочей — не больше 2, можно 0.
 Не отмечай: кадр на стыке сцен (переход), первую секунду сцены, длину субтитров (их режет завод сам).
+Реальные фото и видео автора (сцены с media) — это живые съёмки: не требуй их перерисовать, не ругай за их
+яркость, обычный вид или медленное движение. Важно только, если кадр не про то, о чём фраза, или что-то закрывает главное.
 Если важных замечаний нет — verdict "ok".
 
 Предлагай правки ТОЛЬКО через то, что есть у завода (ниже). Почти всё можно сделать конструктором scene:

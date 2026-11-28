@@ -21,7 +21,7 @@ SCENE_DOC = """- scene — КОНСТРУКТОР. Собирает любую �
   params: {{"zerek": "happy" или {{"emotion": "aha", "pos": "corner|left|right|center|none", "size": "small|normal|big"}},
            "backdrop": "none|day|ground|sea|space|horizon",
            "items": [элементы], "actions": [действия]}}
-  ЭЛЕМЕНТЫ (у каждого короткий "id"; одно из obj / text / arrow / ray):
+  ЭЛЕМЕНТЫ (у каждого короткий "id"; одно из obj / text / arrow / ray / media / mark):
    {{"id": "c", "obj": "cloud" или "icon:leaf", "size": "tiny|small|normal|big|huge",
      "pos": "center|top|bottom|left|right|top-left|top-right|bottom-left|bottom-right" или [доля ширины, доля высоты] например [0.5, 0.8]
             или "inside:c" | "left-of:c" | "right-of:c" | "above:c" | "below:c" | "near:c",
@@ -35,6 +35,10 @@ SCENE_DOC = """- scene — КОНСТРУКТОР. Собирает любую �
    {{"id": "t", "text": "Жүздеген тонна!", "style": "title|big|label|card", "color": "sun|white|blue|green|coral|warm|glow", "pos": "top"}}
    {{"id": "a", "arrow": ["c", "d"], "label": "...", "curved": true}} — стрелка от c к d
    {{"id": "r", "ray": ["sun", "c"], "mode": "scatter|pass|plain"}} — луч света к c (если элемента sun нет — солнце появится само)
+   {{"id": "f", "media": 12, "size": "normal|big|huge", "tilt": -3, "from": 0, "label": "..."}} — РЕАЛЬНОЕ фото/видео автора
+     «открыткой» на ночном фоне (белые поля, лёгкий наклон; видео играет без звука, фото плавно наезжает)
+   {{"id": "m", "mark": "f" (или "bg" — кадр на весь экран), "at": [x, y], "label": "кратер"}} — пульсирующее кольцо
+     на предмете в кадре; x, y — из описания кадра (доли ширины и высоты)
   ДЕЙСТВИЯ (по ходу фразы): {{"at": "слово из фразы" | "60%" | "2с", "do": "...", "id": "c", ...}}
    show, hide, move ("to": позиция), grow / shrink ("k": 1.5 или "size": "big"), spin ("turns": 1), shake, pulse, flash,
    highlight (обвести), cross (зачеркнуть — «так НЕ бывает»), check (галочка — «правильно»),
@@ -60,6 +64,17 @@ CAPABILITIES = f"""ШАБЛОНЫ СЦЕН (template → params):
 {{SCENE_DOC}}
 ПАРАМЕТРЫ — ТОЛЬКО ПЕРЕЧИСЛЕННЫЕ. Не придумывай своих полей: завод их не понимает.
 У каждой сцены можно задать переход ПОСЛЕ неё: "transition": "slide|zoom|flash|spark|fade|cut".
+
+РЕАЛЬНЫЕ КАДРЫ АВТОРА (фото и видео из медиатеки, номера #12 и описания даются в запросе):
+- НА ВЕСЬ ЭКРАН — поле сцены (рядом с template): "media": {{"id": 12, "move": "auto|zoom-in|zoom-out|pan-left|pan-right|pan-up|pan-down|none",
+  "focus": [x, y] — что держать в кадре, "from": секунда начала для видео}}. Лучше для вертикальных кадров и «вау»-мест.
+  Поверх такого кадра — мало элементов: Зерек в углу, заголовок или метка "mark": "bg" (тогда focus — на тот же предмет,
+  иначе он может уйти за край: горизонтальное фото на весь экран обрезается по бокам). Используй template scene
+  (hook и fact тоже можно — завод сам уберёт большого Зерека в угол).
+- «ОТКРЫТКОЙ» — элемент конструктора {{"media": 12}}: для горизонтальных кадров и когда рядом нужны стрелки, подписи, значки.
+- Чередуй: реальный кадр → анимация, которая объясняет → снова кадр. Финал (outro) — без кадра.
+- Бери кадр только если он ЧЕСТНО показывает то, о чём фраза. Не подходит — не используй.
+- Видео автора — без звука, голос и музыка свои. Кадры с крупными лицами посторонних — только открыткой или не брать.
 
 ПРЕДМЕТЫ:
 1) свои, нарисованные в стиле канала (лучше всего): {", ".join(OBJECTS)};
@@ -98,6 +113,7 @@ SYSTEM_TPL = """Ты — сценарист детского научного Yo
   "fact_check": "для автора, на РУССКОМ: ключевые утверждения и насколько они надёжны",
   "missing": ["чего не хватило заводу для честной картинки, на русском. Пусто, если всего хватило"],
   "look_request": "только если автор просит изменить общий вид ВСЕХ роликов (размер субтитров, Зерека, фон, скорость) — его просьба своими словами; иначе не пиши",
+  "music": "настроение музыки: wonder (тайна, космос, ночь), playful (весёлые опыты), japan (Япония), think («почему?», размышление) — или название музыки автора",
   "scenes": [ {"template": "hook", "voice": "...", "params": {...}}, ... ]
 }
 Если автор просит правку — верни ПОЛНЫЙ исправленный JSON того же формата."""
@@ -139,7 +155,9 @@ KNOWN_PARAMS = {
     "scene": {"items", "actions", "zerek", "emotion", "backdrop"},
 }
 ITEM_KEYS = {"id", "obj", "text", "arrow", "ray", "size", "pos", "count", "spread", "label", "label_pos", "contains",
-             "appear", "how", "motion", "style", "color", "curved", "mode"}
+             "appear", "how", "motion", "style", "color", "curved", "mode", "media", "tilt", "from", "move", "focus",
+             "mark", "at"}
+MEDIA_KEYS = {"id", "move", "focus", "from"}
 ACTION_KEYS = {"at", "do", "id", "to", "k", "size", "with", "count", "value", "text", "dur", "turns", "inside", "spread"}
 VERBS = {"show", "hide", "move", "grow", "shrink", "scale", "spin", "shake", "pulse", "flash", "highlight", "cross",
          "check", "replace", "split", "gather", "magnify", "zoom", "zoom-out", "emotion", "say", "label", "color"}
@@ -148,6 +166,14 @@ VERBS = {"show", "hide", "move", "grow", "shrink", "scale", "spin", "shake", "pu
 def obj_ok(name):
     from factory import icons
     return name in OBJECTS or bool(icons.resolve(name))
+
+
+def media_ok(ref):
+    try:
+        from . import media
+        return media.get(int(str(ref).lstrip("#"))) is not None
+    except Exception:
+        return False
 
 
 def _check_scene(p, s, n):
@@ -161,6 +187,10 @@ def _check_scene(p, s, n):
         for k in ("obj", "contains"):
             if it.get(k) is not None and not obj_ok(str(it[k])):
                 miss.append(f"предмет «{it[k]}»")
+        if it.get("media") is not None and not media_ok(it["media"]):
+            miss.append(f"сцена {n}: кадра #{it['media']} нет в медиатеке")
+            it.pop("media")
+            it["obj"] = "question"
     acts = []
     for a in p.get("actions") or []:
         if not isinstance(a, dict):
@@ -207,6 +237,18 @@ def parse_script(text):
             _check_scene(p, s, s["scenes"].index(sc) + 1)
         if sc.get("transition") and sc["transition"] not in TRANSITIONS:
             sc.pop("transition")
+        md = sc.get("media")
+        if md is not None:
+            md = md if isinstance(md, dict) else {"id": md}
+            md = {k: v for k, v in md.items() if k in MEDIA_KEYS}
+            if md.get("id") is not None and media_ok(md["id"]):
+                md["id"] = int(str(md["id"]).lstrip("#"))
+                sc["media"] = md
+            else:
+                sc.pop("media", None)
+                s.setdefault("missing", []).append(f"кадр #{md.get('id')} для сцены {s['scenes'].index(sc) + 1} не найден")
+        for k in [k for k in sc if k not in ("template", "voice", "params", "transition", "media")]:
+            sc.pop(k)
         sc["voice"] = str(sc.get("voice", "")).strip()
     if s.get("missing"):
         s["missing"] = list(dict.fromkeys(s["missing"]))[:15]
@@ -243,11 +285,53 @@ def good_examples(n=4):
             + "\n".join(json.dumps(e, ensure_ascii=False) for e in ex[-n:]))
 
 
-def write_script(topic):
-    messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + good_examples()}]
+def media_block(ids=None):
+    """Описания кадров автора для сценариста."""
+    try:
+        from . import media
+        cat = media.catalog(ids)
+    except Exception:
+        cat = ""
+    if not cat:
+        return ""
+    head = ("\n\nКАДРЫ АВТОРА, которые нужно использовать в этом ролике:\n" if ids else
+            "\n\nКАДРЫ АВТОРА в медиатеке (используй, ТОЛЬКО если кадр честно подходит к теме; не подходит — не бери):\n")
+    return head + cat
+
+
+def write_script(topic, media_ids=None):
+    messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + media_block(media_ids)
+                 + good_examples()}]
     script = parse_script(call_claude(messages, system=system()))
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
+
+
+def write_from_media(ids, hint=""):
+    """«Ролик из этих кадров»: агент сам находит детский научный вопрос, на который отвечают кадры."""
+    req = ("Автор прислала свои кадры (Зерек путешествует и всё замечает). Придумай один понятный ребёнку научный "
+           "вопрос «Неге…?» / «Қалай…?», который хорошо объясняется ИМЕННО этими кадрами, и напиши сценарий Shorts. "
+           "Минимум в половине сцен — кадры автора (на весь экран или открыткой), между ними — анимация, которая объясняет. "
+           "title — сам вопрос на казахском." + (f" Подсказка автора: «{hint}»." if hint else ""))
+    messages = [{"role": "user", "content": req + media_block(ids) + good_examples()}]
+    script = parse_script(call_claude(messages, system=system()))
+    messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
+    return script, messages
+
+
+SHOTS_SYSTEM = """Ты помогаешь автору детского научного канала снять реальные кадры к сценарию Shorts.
+Для каждой сцены по порядку предложи, что снять (коротко, по-русски, до 12 слов, конкретно: что, крупно/общий план,
+фото или видео 5–10 с). Если для сцены реальный кадр не нужен (анимация лучше объясняет, финал) — пустая строка.
+Ответ — ТОЛЬКО JSON-массив строк, по одной на сцену."""
+
+
+def shot_ideas(script):
+    lines = "\n".join(f"{i + 1}. {sc['voice']}" for i, sc in enumerate(script["scenes"]))
+    text = call_claude([{"role": "user", "content": f"Тема: {script.get('title', '')}\nСцены:\n{lines}"}],
+                       system=SHOTS_SYSTEM, max_tokens=800)
+    a, b = text.find("["), text.rfind("]")
+    out = json.loads(text[a:b + 1])
+    return [str(x or "") for x in out][:len(script["scenes"])]
 
 
 def revise(messages, request):
@@ -289,8 +373,15 @@ def format_script(s, pid=None):
             things = [t.replace("icon:", "") for t in things if t]
             acts = [str(x.get("do")) for x in p.get("actions", [])]
             vis += (": " + ", ".join(things[:5]) if things else "") + (f" ({', '.join(acts[:4])})" if acts else "")
+        md = sc.get("media")
+        if md:
+            vis = f"📷#{md.get('id')} " + vis
+        cards = [x.get("media") for x in p.get("items", []) or [] if isinstance(x, dict) and x.get("media") is not None]
+        if cards:
+            vis += " " + " ".join(f"🖼#{c}" for c in cards)
         t += f"{num[i] if i < len(num) else str(i + 1) + '.'} [{vis}]\n{sc['voice']}\n\n"
-    t += f"📺 {s.get('youtube_title', '')}\n\n🔎 Проверка фактов:\n{s.get('fact_check', '—')}\n\n"
+    t += f"📺 {s.get('youtube_title', '')}" + (f"   🎵 {s['music']}" if s.get("music") else "") + \
+        f"\n\n🔎 Проверка фактов:\n{s.get('fact_check', '—')}\n\n"
     if s.get("missing"):
         t += "🎨 Заводу не хватило: " + ", ".join(s["missing"][:6]) + " (/дорисовать — список)\n\n"
     t += "✏️ Правка — ОТВЕТЬ на это сообщение текстом."

@@ -30,6 +30,7 @@ import re
 
 from .style import *
 from . import look as LK
+from . import media as MEDIA
 from . import objects as OBJ
 from . import scenes as S
 
@@ -42,6 +43,8 @@ GAP = 0.35
 def _leaves(m):
     if getattr(m, "is_glow", False):
         return []
+    if isinstance(m, ImageMobject):
+        return [m]
     if m.submobjects:
         out = []
         for sm in m.submobjects:
@@ -63,7 +66,7 @@ def box(m):
 def dim(mob, f):
     """Анимации «притушить» видимые части (свечение не трогаем — иначе оно станет сплошным пятном)."""
     return [l.animate.set_fill(opacity=l.get_fill_opacity() * f).set_stroke(opacity=l.get_stroke_opacity() * f)
-            for l in _leaves(mob)]
+            for l in _leaves(mob) if isinstance(l, VMobject)]
 
 
 def overlap(a, b):
@@ -96,6 +99,7 @@ class Item:
         self.id = str(spec.get("id") or f"_{n}")
         self.n = n
         self.kind = ("obj" if spec.get("obj") is not None else "text" if spec.get("text") is not None
+                     else "media" if spec.get("media") is not None else "mark" if spec.get("mark")
                      else "arrow" if spec.get("arrow") else "ray" if spec.get("ray") else None)
         self.visual = VGroup()       # сам предмет (или его копии)
         self.copies = []             # отдельные копии при count > 1
@@ -110,7 +114,7 @@ class Item:
 
     @property
     def mob(self):
-        g = VGroup(self.visual)
+        g = VGroup(self.visual) if isinstance(self.visual, VMobject) else Group(self.visual)
         if self.label is not None:
             g.add(self.label)
         if self.field is not None:
@@ -120,7 +124,7 @@ class Item:
         return g
 
     def box(self):
-        return box(VGroup(self.visual, *([self.label] if self.label is not None else [])))
+        return box(Group(self.visual, *([self.label] if self.label is not None else [])))
 
     def shift(self, v):
         self.mob.shift(v)
@@ -294,13 +298,15 @@ class Builder:
                 continue
             it = Item(spec, n)
             if it.kind is None:
-                self.warn(f"элемент {it.id}: непонятно, что это (нужно obj, text, arrow или ray)")
+                self.warn(f"элемент {it.id}: непонятно, что это (нужно obj, text, media, mark, arrow или ray)")
                 continue
             try:
                 if it.kind == "obj":
                     self.make_obj(it)
                 elif it.kind == "text":
                     it.visual = VGroup(make_text(spec))
+                elif it.kind == "media":
+                    self.make_media(it)
             except Exception as e:
                 self.warn(f"элемент {it.id}: {e}")
                 continue
@@ -334,6 +340,64 @@ class Builder:
             else:
                 self.warn(f"элемент {it.id}: нет частиц «{sp['contains']}»")
         it.spread = spread
+
+    def make_media(self, it):
+        """Реальное фото/видео «открыткой» на ночном фоне."""
+        sp = it.spec
+        n_media = sum(1 for x in self.items if x.kind == "media")
+        tilt = sp.get("tilt", -2.5 if n_media % 2 == 0 else 2.5)
+        it.visual = MEDIA.CardFootage(sp.get("media"), size=sp.get("size", "big"), tilt=tilt, dur=self.dur + 0.8,
+                                      start=float(sp.get("from", 0) or 0), move=sp.get("move", "auto"),
+                                      focus=sp.get("focus"))
+        it.name = "media"
+        if sp.get("label"):
+            it.label = label_text(str(sp["label"]), size=LOOK["label_size"], max_w=6.5)
+            self.place_label(it)
+
+    def make_mark(self, it):
+        """Пульсирующее кольцо на месте предмета в реальном кадре (+ подпись) — «вот он!»."""
+        sp = it.spec
+        ref = str(sp.get("mark"))
+        try:
+            u, v = float(sp["at"][0]), float(sp["at"][1])
+        except Exception:
+            u, v = 0.5, 0.5
+        if ref in ("bg", "фон"):
+            src = S.FOOTAGE["bg"]
+        else:
+            host = self.by_id.get(ref)
+            src = host.visual if host is not None and host.kind == "media" else None
+        if src is None or not hasattr(src, "point_of"):
+            self.warn(f"метка {it.id}: нет кадра «{ref}»")
+            return None
+        ring = MEDIA.marker(color=color_of(sp.get("color"), SUN))
+        g = VGroup(ring)
+
+        def inside(p):          # предмет может оказаться за краем кадра (фото обрезано по вертикали) — держим в кадре
+            return np.array([min(max(p[0], -4.1), 4.1), min(max(p[1], -3.0), 7.6), 0])
+        p0 = src.point_of(u, v)
+        if abs(p0[0]) > 4.2 or p0[1] > 7.7 or p0[1] < -3.2:
+            self.warn(f"метка {it.id}: точка [{u}, {v}] за краем кадра — поставь focus кадра на этот предмет")
+        p0 = inside(p0)
+        ring.move_to(p0)
+        if sp.get("label"):
+            lb = label_text(str(sp["label"]), size=LOOK["label_size"] * 0.85, max_w=4.6)
+            pill = RoundedRectangle(corner_radius=0.22, width=lb.width + 0.45, height=lb.height + 0.3,
+                                    stroke_width=0, fill_color=INK, fill_opacity=0.82)
+            lab = VGroup(pill, lb.move_to(pill))
+            up = p0[1] + 1.4 < ZONE[3]
+            lab.next_to(ring, UP if up else DOWN, buff=0.25)
+            if lab.get_left()[0] < ZONE[0]:
+                lab.shift(RIGHT * (ZONE[0] - lab.get_left()[0]))
+            if lab.get_right()[0] > ZONE[2]:
+                lab.shift(LEFT * (lab.get_right()[0] - ZONE[2]))
+            g.add(lab)
+
+        def follow(m, dt, src=src, u=u, v=v):
+            p = inside(src.point_of(u, v))
+            m.shift(p - m[0][2].get_center())
+        g.add_updater(follow)
+        return g
 
     def place_label(self, it):
         b = box(it.visual)
@@ -393,7 +457,7 @@ class Builder:
         return None
 
     def layout(self):
-        placeable = [it for it in self.items if it.kind in ("obj", "text")]
+        placeable = [it for it in self.items if it.kind in ("obj", "text", "media")]
         absolute, relative, auto = [], [], []
         for it in placeable:
             pos = it.spec.get("pos")
@@ -603,6 +667,15 @@ class Builder:
         s = self.s
         if it.kind in ("arrow", "ray"):
             return self.draw_link(it)
+        if it.kind == "mark":
+            g = self.make_mark(it)
+            if g is not None:
+                it.visual = g
+                self.s.play(FadeIn(g, scale=0.5), run_time=0.4, rate_func=rate_functions.ease_out_back)
+            it.shown = True
+            return
+        if it.kind == "media" and how in ("draw", "grow"):
+            how = "pop"
         m = it.mob
         st = it.spec.get("style")
         if it.kind == "text" and st in ("title", "big") and not it.spec.get("how"):
@@ -629,6 +702,10 @@ class Builder:
         if it.kind == "text":
             if mo in ("pulse", "auto") and it.spec.get("style") in ("title", "big"):
                 OBJ.pulse(it.visual, 0.04, 4.0)
+            return
+        if it.kind == "media":
+            if mo not in ("none", "spin", "shake", "blink", "fall", "rise"):
+                bob(it.visual, 0.05, 1.1, it.n)
             return
         if it.kind != "obj":
             return
@@ -799,7 +876,7 @@ class Builder:
                 return
             mine = {id(it)} | {id(x) for x in it.attached}
             taken = list(self.obstacles) + [x.box() for x in self.items
-                                            if x.shown and id(x) not in mine and x.kind in ("obj", "text")]
+                                            if x.shown and id(x) not in mine and x.kind in ("obj", "text", "media")]
             pt = self.best_spot(it, pt, taken)
             v = pt - bcenter(it.box())
             group = VGroup(it.mob, *[x.mob for x in it.attached])
