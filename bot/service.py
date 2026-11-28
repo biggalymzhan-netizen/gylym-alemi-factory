@@ -733,13 +733,39 @@ class Service:
                      kb([("🎬 Сделать Shorts", f"a|new|{row}")]))
 
     # ---------------- МЕДИАТЕКА (/кадры) ----------------
-    def on_media(self, kind, file_id, ext, size=0, caption="", reply_to=None):
+    def on_media(self, kind, file_id, ext, size=0, caption="", reply_to=None, msg_id=None):
         """Фото/видео от Галы: скачать, описать глазами Claude, положить в медиатеку (по очереди, в фоне)."""
         if size and size > media.MAX_TG:
             self.ui.send(f"⚠️ Файл {size / 1e6:.0f} МБ — Telegram не даёт боту скачать больше 20 МБ.\n"
                          "Видео: обрежь до 5–15 секунд или отправь обычным видео (не файлом) — Telegram его сожмёт.")
             return
-        self.media_q.put((kind, file_id, ext, caption or "", reply_to))
+        self.media_q.put((kind, file_id, ext, caption or "", reply_to, msg_id))
+
+    # какие кадры стоят за сообщением: ответ на него текстом = подпись/поправка автора к кадрам
+    def _remember_msg(self, msg_id, ids):
+        if msg_id and ids:
+            db.kv_set(f"media_msg_{msg_id}", list(ids))
+
+    def media_for_msg(self, msg_id):
+        return db.kv_get(f"media_msg_{msg_id}") if msg_id else None
+
+    def media_note(self, msg_id, text):
+        """Гала ответила на сообщение о кадре: «это метель, а не туман» → подпись к кадру, Claude смотрит заново."""
+        import re as _re
+        ids = self.media_for_msg(msg_id) or []
+        nums = [int(x) for x in _re.findall(r"#(\d+)", text)]
+        if nums:
+            ids = [i for i in nums if media.get(i)]
+            text = _re.sub(r"#\d+", "", text).strip(" ,.:—-")
+        if not ids or not text:
+            self.ui.send("Напиши, что на кадре, ответом на сообщение о нём (например: «метель на трассе»).")
+            return
+        for i in ids:
+            m = media.get(i)
+            if m:
+                note = (m.get("caption") or "").strip()
+                media.update(i, caption=(note + "; " + text).strip("; ") if note else text)
+        self.describe_again(ids, head="📷 Учла подпись и описала заново:")
 
     def _media_worker(self):
         import time as _t
@@ -757,7 +783,7 @@ class Service:
                 if self.media_q.empty():
                     self._flush_media()
 
-    def _media_one(self, kind, file_id, ext, caption, reply_to):
+    def _media_one(self, kind, file_id, ext, caption, reply_to, msg_id=None):
         try:
             m = media.ingest(file_id, kind, ext, caption)
         except Exception as e:
@@ -773,8 +799,10 @@ class Service:
             m = media.get(m["id"])
         except Exception as e:
             log.warning("describe #%s: %s", m["id"], traceback.format_exc())
-            self.ui.send(f"⚠️ Кадр #{m['id']} сохранён, но Claude не смог его описать: {str(e)[:300]}\n"
-                         f"Повторить: /кадры описать {m['id']}")
+            mid = self.ui.send(f"⚠️ Кадр #{m['id']} сохранён, но Claude не смог его описать: {str(e)[:300]}\n"
+                               f"Повторить: /кадры описать {m['id']}. Или ответь на это сообщение, что на кадре.")
+            self._remember_msg(mid, [m["id"]])
+        self._remember_msg(msg_id, [m["id"]])          # ответ на своё же видео текстом — тоже подпись
         ask = db.kv_get(f"shot_ask_{reply_to}") if reply_to else None
         if ask:
             self._attach_shot(ask["pid"], ask["scene"], m)
@@ -786,8 +814,8 @@ class Service:
                 return
         self.media_batch.append(m["id"])
 
-    def describe_again(self, ids):
-        """Повторно описать кадры (если в первый раз Claude не справился)."""
+    def describe_again(self, ids, head="📷 Описала:"):
+        """Повторно описать кадры (если в первый раз Claude не справился или автор дала подпись)."""
         done, failed = [], []
         for i in ids:
             m = media.get(i)
@@ -799,8 +827,10 @@ class Service:
             except Exception as e:
                 log.warning("describe again #%s: %s", i, traceback.format_exc())
                 failed.append(f"#{i}: {str(e)[:200]}")
-        self.ui.send(("📷 Описала:\n" + "\n".join("• " + d for d in done) if done else "") +
-                     ("\n⚠️ Не получилось:\n" + "\n".join(failed) if failed else ""))
+        mid = self.ui.send((head + "\n" + "\n".join("• " + d for d in done) if done else "") +
+                           ("\n⚠️ Не получилось:\n" + "\n".join(failed) if failed else "") +
+                           "\n\nНе так? Ответь на это сообщение, что на кадре, — учту.")
+        self._remember_msg(mid, ids)
 
     def _flush_media(self):
         ids, self.media_batch = self.media_batch, []
@@ -826,8 +856,10 @@ class Service:
         rows = [[("🎬 Ролик из этих кадров", f"a|frommedia|{n}")]]
         if any(not (media.get(i) or {}).get("info") for i in ids):
             rows.append([("🔁 Описать заново", f"a|mdesc|{n}")])
-        self.ui.send(f"📷 В медиатеке ({len(lines)}):\n" + "\n".join(lines) +
-                     "\n\nЗерек подхватит эти кадры, когда тема подойдёт. Или сразу:", rows)
+        mid = self.ui.send(f"📷 В медиатеке ({len(lines)}):\n" + "\n".join(lines) +
+                           "\n\nНе так понял кадр — ответь на это сообщение, что на нём. "
+                           "Зерек подхватит эти кадры, когда тема подойдёт. Или сразу:", rows)
+        self._remember_msg(mid, ids)
 
     def media_list(self, arg=""):
         parts = arg.split()
@@ -843,10 +875,16 @@ class Service:
             if not m:
                 self.ui.send("Такого кадра нет.")
                 return
+            if len(parts) > 1:                  # «/кадры 1 метель на трассе» — подпись к кадру
+                self._remember_msg(-m["id"], [m["id"]])
+                self.media_note(-m["id"], " ".join(parts[1:]))
+                return
             i = m["info"] or {}
-            self.ui.send(f"{media.short(m)}\n{i.get('what', '')}\n"
+            mid = self.ui.send(f"{media.short(m)}\n{i.get('what', '')}\n"
                          + (f"Идеи: {'; '.join(i.get('ideas', [])[:3])}\n" if i.get("ideas") else "")
-                         + (f"Было в роликах: {', '.join('#' + str(x) for x in m['used'])}" if m["used"] else "Ещё не использован."))
+                         + (f"Было в роликах: {', '.join('#' + str(x) for x in m['used'])}" if m["used"] else "Ещё не использован.")
+                         + "\n\nНе так? Ответь на это сообщение, что на кадре, — учту.")
+            self._remember_msg(mid, [m["id"]])
             return
         items = media.recent(16)
         if not items:
@@ -945,8 +983,9 @@ class Service:
             sh["scenes"].setdefault(str(scene), []).append(m["id"])
             where = f"сцена {scene + 1}"
         db.kv_set(f"shots_{pid}", sh)
-        self.ui.send(f"📷 {media.short(m)} → #{pid}, {where}.",
-                     kb([("✅ Встроить кадры", f"a|shotsapply|{pid}")]))
+        mid = self.ui.send(f"📷 {media.short(m)} → #{pid}, {where}.",
+                           kb([("✅ Встроить кадры", f"a|shotsapply|{pid}")]))
+        self._remember_msg(mid, [m["id"]])
 
     def apply_shots(self, pid):
         sh = db.kv_get(f"shots_{pid}") or {}

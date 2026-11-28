@@ -40,7 +40,8 @@ HELP = """🐆 Ғылым әлемі — команды
 
 Реальные кадры и музыка:
 пришли боту фото или видео (можно с подписью) — Claude опишет и положит в медиатеку; фото лучше файлом
-/кадры — медиатека (/кадры 12 — подробно, /кадры удалить 12, /кадры описать 12)
+не так понял кадр — ответь на сообщение о нём (или на само видео), что на кадре
+/кадры — медиатека (/кадры 12 — подробно, /кадры 12 метель на трассе — подпись, /кадры удалить 12, /кадры описать 12)
 «📷 Кадры» под сценарием — ответь фото/видео на сообщение нужной сцены
 «🎬 Ролик из этих кадров» — Зерек сам придумает вопрос по присланным кадрам
 /музыка — музыка роликов (своя канала или пришли аудиофайл); /памятка — как снимать
@@ -243,6 +244,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.look_change, text)
     elif msg.reply_to_message and svc.shot_ask(msg.reply_to_message.message_id):
         await run(svc.attach_existing, svc.shot_ask(msg.reply_to_message.message_id), text)
+    elif msg.reply_to_message and svc.media_for_msg(msg.reply_to_message.message_id):
+        await run(svc.media_note, msg.reply_to_message.message_id, text)
     elif msg.reply_to_message:
         p, kind = db.by_any_msg(msg.reply_to_message.message_id)
         if p:
@@ -287,7 +290,7 @@ async def on_photo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     msg = update.message
     ph = msg.photo[-1]                      # самый большой размер
-    svc.on_media("photo", ph.file_id, ".jpg", ph.file_size or 0, msg.caption or "", _reply_id(msg))
+    svc.on_media("photo", ph.file_id, ".jpg", ph.file_size or 0, msg.caption or "", _reply_id(msg), msg.message_id)
 
 
 async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -297,7 +300,7 @@ async def on_video(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     v = msg.video or msg.video_note
     mime = getattr(v, "mime_type", "") or ""
     ext = ".mov" if "quicktime" in mime else ".webm" if "webm" in mime else ".mp4"
-    svc.on_media("video", v.file_id, ext, v.file_size or 0, msg.caption or "", _reply_id(msg))
+    svc.on_media("video", v.file_id, ext, v.file_size or 0, msg.caption or "", _reply_id(msg), msg.message_id)
 
 
 # ---------------- ОБНОВЛЕНИЕ ИЗ TELEGRAM ----------------
@@ -318,10 +321,12 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     mime = doc.mime_type or ""
     msg = update.message
     if ext in media.PHOTO_EXT or (mime.startswith("image/") and not name.endswith(".zip")):
-        svc.on_media("photo", doc.file_id, ext or ".jpg", doc.file_size or 0, msg.caption or "", _reply_id(msg))
+        svc.on_media("photo", doc.file_id, ext or ".jpg", doc.file_size or 0, msg.caption or "", _reply_id(msg),
+                     msg.message_id)
         return
     if ext in media.VIDEO_EXT or mime.startswith("video/"):
-        svc.on_media("video", doc.file_id, ext or ".mp4", doc.file_size or 0, msg.caption or "", _reply_id(msg))
+        svc.on_media("video", doc.file_id, ext or ".mp4", doc.file_size or 0, msg.caption or "", _reply_id(msg),
+                     msg.message_id)
         return
     if ext in media.AUDIO_EXT or mime.startswith("audio/"):
         await run(svc.on_music, doc.file_id, os.path.splitext(doc.file_name or "music")[0], ext or ".mp3",
