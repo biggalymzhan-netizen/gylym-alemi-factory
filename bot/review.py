@@ -6,6 +6,7 @@
 """
 import base64
 import json
+import re
 import os
 import subprocess
 import tempfile
@@ -123,8 +124,7 @@ def contact_sheet(video, out_png, fps=1, cols=8, width=270):
 def _review_system():
     """Правила для контролёра. Возможности завода берём прямо из инструкции сценариста —
     чтобы контролёр не придумывал несуществующие настройки."""
-    s = agent.SYSTEM
-    caps = s[s.find("ШАБЛОНЫ СЦЕН"):s.find("Эмоции Зерека")]
+    caps = agent.CAPS
     return """Ты — опытный и доброжелательный режиссёр детского научного YouTube Shorts-канала «Ғылым әлемі»
 (казахский язык, дети 8–12 лет). Тебе дают раскадровку (кадр в секунду, номер секунды в углу), сценарий и технические замеры.
 Задача: найти то, что РЕАЛЬНО мешает ребёнку понять идею, — а не довести ролик до идеала. Хороший детский Shorts ≠ идеальный.
@@ -136,10 +136,14 @@ def _review_system():
 Не отмечай: кадр на стыке сцен (переход), первую секунду сцены, длину субтитров (их режет завод сам).
 Если важных замечаний нет — verdict "ok".
 
-Предлагай правки ТОЛЬКО через то, что есть у завода (ниже). Не придумывай новых настроек вроде "label_pos" или "rays".
-Если нужного нет в библиотеке — так и напиши в problem, а fix оставь пустым.
+Предлагай правки ТОЛЬКО через то, что есть у завода (ниже). Почти всё можно сделать конструктором scene:
+какие элементы, где (pos), какого размера, на каком слове появиться или что сделать (actions), значки icon:<слово>.
+Пиши fix конкретно: «сцена 3: в scene сделать облако huge с contains drop и действие magnify на слове «тамшы»».
+Если нужного нет даже в конструкторе — так и напиши в problem, а fix оставь пустым.
+Если в технических замерах есть «завод не понял» — это важно: предложи, как сказать то же доступными средствами.
 
 """ + caps + """
+""" + agent.author_rules().replace("соблюдай всегда", "нарушение правила — замечание уровня «важно»") + """
 Ответ — ТОЛЬКО валидный JSON без markdown. Внутри текста не используй двойные кавычки, для цитат — «ёлочки».
 {"verdict": "ok" или "fix", "summary": "1 предложение по-русски",
  "issues": [{"scene": номер, "level": "важно" или "мелочь", "problem": "коротко по-русски", "fix": "правка сценария по-русски"}]}
@@ -180,20 +184,29 @@ def _parse_json(text):
         raise ValueError(f"{e.msg}, символ {e.pos}") from None
 
 
-def review(video, script, job=None, use_ai=True):
-    """Полная проверка. Возвращает dict: verdict, summary, issues[{scene, problem, fix}]."""
+def review(video, script, job=None, use_ai=True, warnings=None):
+    """Полная проверка. Возвращает dict: verdict, summary, issues[{scene, problem, fix}].
+    warnings — что завод не понял при сборке (из warnings.json)."""
     tech = tech_checks(video, job)
+    for w in warnings or []:
+        m = re.match(r"сцена (\d+)", w)
+        tech.append((int(m.group(1)) if m else None, "завод не понял: " + w))
     res = {"verdict": "ok", "summary": "", "issues": []}
     if use_ai:
         try:
             res = ai_review(video, script, tech)
         except Exception as e:
             res = {"verdict": "fix" if tech else "ok", "summary": f"(ИИ-проверка не сработала: {e})", "issues": []}
-    # технические замечания всегда показываем, даже если ИИ их не упомянул
+    # технические замечания всегда показываем, даже если ИИ их не упомянул.
+    # Длина ролика зависит от текста, а не от анимации, — это «мелочь» (автопилот её не исправит).
     have = {(i.get("scene"), i.get("problem")) for i in res.get("issues", [])}
     for s, t in tech:
         if (s, t) not in have:
-            res.setdefault("issues", []).append({"scene": s, "problem": t, "fix": "", "level": "важно"})
+            lvl = "мелочь" if t.startswith("длина") else "важно"
+            res.setdefault("issues", []).append({"scene": s, "problem": t, "fix": "", "level": lvl})
+    for i in res.get("issues", []):           # ИИ тоже мог отметить длину важной
+        if str(i.get("problem", "")).startswith("длина"):
+            i["level"] = "мелочь"
     if any(i.get("level", "важно") == "важно" for i in res.get("issues", [])):
         res["verdict"] = "fix"
     return res
@@ -210,7 +223,8 @@ def format_review(pid, res, kind, round_no=1):
     if not imp:
         t = f"🔍 Контролёр: {head} #{pid} — ✅ можно одобрять. {res.get('summary', '')}".strip()
         if minor:
-            t += "\nМелочи (по желанию):\n" + "\n".join(f"• сцена {i.get('scene')}: {i.get('problem')}" for i in minor)
+            t += "\nМелочи (по желанию):\n" + "\n".join(
+                f"• {('сцена ' + str(i['scene']) + ': ') if i.get('scene') else ''}{i.get('problem')}" for i in minor)
         return t
     lines = [f"🔍 Контролёр: {head} #{pid}, проверка №{round_no}. {res.get('summary', '')}".strip()]
     for it in imp[:4]:

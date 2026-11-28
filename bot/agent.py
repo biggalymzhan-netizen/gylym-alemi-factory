@@ -4,15 +4,76 @@ import re
 import requests
 from . import config as C
 
-TEMPLATES = ["hook", "show", "compare", "process", "fact", "outro", "sky_scatter", "reflect", "color_mix", "magnify"]
+TEMPLATES = ["hook", "show", "compare", "process", "fact", "outro", "sky_scatter", "reflect", "color_mix", "magnify",
+             "scene"]
+TRANSITIONS = ["slide", "zoom", "flash", "spark", "fade", "cut"]
 OBJECTS = ["sun", "earth", "moon", "cloud", "drop", "snowflake", "atom", "lightning", "plant", "star",
            "magnet", "wave_long", "wave_short", "thermometer", "eye", "light_ray", "rainbow", "ice", "fire", "question"]
 EMOTIONS = ["happy", "surprised", "thinking", "aha", "laugh"]
 TEMPLATE_RU = {"hook": "Вопрос", "show": "Показ", "compare": "Сравнение", "process": "Процесс",
                "fact": "Ойпырмай!", "outro": "Финал", "sky_scatter": "Рассеяние света",
-               "reflect": "Свет и вещество", "color_mix": "Цвета → белый", "magnify": "Лупа"}
+               "reflect": "Свет и вещество", "color_mix": "Цвета → белый", "magnify": "Лупа",
+               "scene": "Конструктор"}
 
-SYSTEM = f"""Ты — сценарист детского научного YouTube-канала «Ғылым әлемі» на казахском языке.
+SCENE_DOC = """- scene — КОНСТРУКТОР. Собирает любую картинку из элементов и действий по ходу фразы. Используй его, когда
+  готовый шаблон не показывает мысль честно, когда важен порядок (сначала одно, потом другое), движение, превращение,
+  стрелки, лупа, несколько предметов в определённых местах — и для правок автора по анимации.
+  params: {{"zerek": "happy" или {{"emotion": "aha", "pos": "corner|left|right|center|none", "size": "small|normal|big"}},
+           "backdrop": "none|day|ground|sea|space|horizon",
+           "items": [элементы], "actions": [действия]}}
+  ЭЛЕМЕНТЫ (у каждого короткий "id"; одно из obj / text / arrow / ray):
+   {{"id": "c", "obj": "cloud" или "icon:leaf", "size": "tiny|small|normal|big|huge",
+     "pos": "center|top|bottom|left|right|top-left|top-right|bottom-left|bottom-right" или [доля ширины, доля высоты] например [0.5, 0.8]
+            или "inside:c" | "left-of:c" | "right-of:c" | "above:c" | "below:c" | "near:c",
+     "count": 1–30, "spread": "cluster|row|column|ring|rain|fill|scatter",
+     "label": "подпись (1–2 слова)", "label_pos": "below|above|left|right",
+     "contains": "drop" — крошечные частицы внутри (облако из капель, вещество из атомов); их показывает лупа и луч,
+     "appear": "слово из фразы" | "40%" | "2с" — когда появиться (по умолчанию сразу),
+     "how": "pop|fade|grow|draw|fly-left|fly-right|fly-up|fly-down|fall",
+     "motion": "auto|none|float|spin|pulse|wobble|drift|shake|fall|rise|blink|orbit:c"}}
+     (fall/rise с count — дождь, снег, пузырьки; orbit:c — кружит вокруг c)
+   {{"id": "t", "text": "Жүздеген тонна!", "style": "title|big|label|card", "color": "sun|white|blue|green|coral|warm|glow", "pos": "top"}}
+   {{"id": "a", "arrow": ["c", "d"], "label": "...", "curved": true}} — стрелка от c к d
+   {{"id": "r", "ray": ["sun", "c"], "mode": "scatter|pass|plain"}} — луч света к c (если элемента sun нет — солнце появится само)
+  ДЕЙСТВИЯ (по ходу фразы): {{"at": "слово из фразы" | "60%" | "2с", "do": "...", "id": "c", ...}}
+   show, hide, move ("to": позиция), grow / shrink ("k": 1.5 или "size": "big"), spin ("turns": 1), shake, pulse, flash,
+   highlight (обвести), cross (зачеркнуть — «так НЕ бывает»), check (галочка — «правильно»),
+   replace ("with": "ice" — вода превращается в лёд), split ("count": 6 — один распадается на много), gather (много → один),
+   magnify (лупа над элементом с contains), zoom ("k": 1.6 — приблизить к элементу), zoom-out,
+   emotion ("value": "aha" — эмоция Зерека), say ("text": "короткая реплика Зерека в облачке"),
+   label ("text": новая подпись), color ("value": цвет).
+  Раскладка безопасная: завод сам не даёт элементам налезать друг на друга, на Зерека и на субтитры.
+  Пример (капли в облаке под лупой): {{"items": [{{"id": "c", "obj": "cloud", "size": "huge", "contains": "drop", "label": "бұлт"}}],
+   "actions": [{{"at": "тамшы", "do": "magnify", "id": "c"}}, {{"at": "көзбен", "do": "emotion", "value": "aha"}}]}}"""
+
+CAPABILITIES = f"""ШАБЛОНЫ СЦЕН (template → params):
+- hook: {{"title": "короткий вопрос на экране", "emotion": "thinking"}}
+- show: {{"objects": [1–2 объекта, лучше 1], "labels": [подписи на казахском, 1–2 слова], "sizes": ["normal", "small"]}} — заголовок не нужен, текст уже в субтитрах
+- compare: {{"title": "необязательно", "left": {{"obj": "...", "label": "...", "size": "..."}}, "right": {{"obj": "...", "label": "..."}}}}
+- process: {{"steps": [{{"obj": "...", "label": "..."}}, ... 2–3 шага]}}
+- fact: {{"exclaim": "Ойпырмай!", "text": "главное коротко, 2–5 слов, лучше с цифрой (например «Жүздеген тонна!») — НЕ повторяй фразу целиком", "emotion": "surprised", "obj": "необязательно: предмет, который показывает факт", "size": "..."}}
+- outro: {{"text": "Жазыл!"}}
+- sky_scatter: {{}} — ТОЛЬКО для темы цвета неба / рассеяния света в атмосфере.
+- reflect: свет падает на предмет. Один: {{"obj": "snowflake", "mode": "scatter" (разлетается — белые, непрозрачные) или "pass" (проходит — прозрачные), "label": "...", "inside": "частицы внутри, на которых рассеивается свет", "size": "..."}}. Два: {{"left": {{"obj": "ice", "mode": "pass", "label": "..."}}, "right": {{"obj": "snowflake", "mode": "scatter", "label": "..."}}}}.
+- color_mix: {{"label": "ақ"}} — все цвета радуги сливаются в белый свет и попадают в глаз.
+- magnify: {{"obj": "cloud", "inside": "drop", "label": "тамшы", "emotion": "surprised"}} — лупа над предметом с крошечными частицами.
+{{SCENE_DOC}}
+ПАРАМЕТРЫ — ТОЛЬКО ПЕРЕЧИСЛЕННЫЕ. Не придумывай своих полей: завод их не понимает.
+У каждой сцены можно задать переход ПОСЛЕ неё: "transition": "slide|zoom|flash|spark|fade|cut".
+
+ПРЕДМЕТЫ:
+1) свои, нарисованные в стиле канала (лучше всего): {", ".join(OBJECTS)};
+2) БИБЛИОТЕКА из 1280 значков в цветах канала: "icon:<английское слово>" — icon:leaf, icon:alarm clock, icon:volcano,
+   icon:tree, icon:apple, icon:brain, icon:microbe… Подходит почти любой предмет, животное, еда, часть тела, прибор.
+   Частые: {{ICONS}}.
+Если подходящего нет — "question" и запиши в "missing", чего не хватило.
+РАЗМЕР: "size"/"sizes": tiny, small, normal, big (в конструкторе ещё huge). Маленький по смыслу предмет (тамшы, кристалл, атом)
+рядом с большим — делай small или tiny, чтобы картинка не спорила со словами.
+Одна идея на сцену. Предмет должен честно иллюстрировать сказанное (не fire для заката, не rainbow для смешения цветов в белый).
+Предметы «живые» (снежинка вращается, глаз моргает, облако плывёт), появляются в момент, когда их называют.
+"""
+
+SYSTEM_TPL = """Ты — сценарист детского научного YouTube-канала «Ғылым әлемі» на казахском языке.
 Аудитория: дети 8–12 лет. Ведущий — Зерек, детёныш снежного барса в тюбетейке. Помощник — Ұшқын, светящаяся искорка.
 Канал отмечен «для детей»: комментарии отключены, поэтому НЕ проси писать в комментариях.
 
@@ -25,38 +86,31 @@ SYSTEM = f"""Ты — сценарист детского научного YouTu
 - Только проверенные научные факты школьного уровня. Если не уверен — не пиши. Не упрощай до неправды.
 - Структура: 1) hook — вопрос-крючок; 2) 2–4 сцены объяснения; 3) fact — неожиданный факт («Ойпырмай!»); 4) outro — призыв подписаться и «келесі сұрақта кездесеміз».
 
-ШАБЛОНЫ СЦЕН (template → params):
-- hook: {{"title": "короткий вопрос на экране", "emotion": "thinking"}}
-- show: {{"objects": [1–2 объекта, лучше 1], "labels": [подписи на казахском, 1–2 слова], "sizes": ["normal", "small"]}} — заголовок не нужен, текст уже в субтитрах
-- compare: {{"title": "необязательно", "left": {{"obj": "...", "label": "..."}}, "right": {{"obj": "...", "label": "..."}}}}
-- process: {{"steps": [{{"obj": "...", "label": "..."}}, ... 2–3 шага]}}
-- fact: {{"exclaim": "Ойпырмай!", "text": "главное коротко, 2–5 слов, лучше с цифрой (например «Жүздеген тонна!») — НЕ повторяй фразу целиком, она и так в субтитрах", "emotion": "surprised", "obj": "необязательно: объект из библиотеки, который показывает факт (например cloud)"}}
-- outro: {{"text": "Жазыл!"}}
-- sky_scatter: {{}} — ТОЛЬКО для тем про цвет неба / рассеяние света в атмосфере.
-- reflect: свет падает на предмет. Один предмет: {{"obj": "snowflake", "mode": "scatter" (свет разлетается во все стороны — белые, блестящие, непрозрачные вещи) или "pass" (свет проходит насквозь — прозрачные вещи), "label": "необязательно", "inside": "необязательно: мелкие частицы внутри, на которых рассеивается свет (например для cloud — drop, для снега — snowflake)"}}.
-  Сравнение двух: {{"left": {{"obj": "ice", "mode": "pass", "label": "..."}}, "right": {{"obj": "snowflake", "mode": "scatter", "label": "..."}}}}.
-  Для тем: почему снег/облака/молоко/пена белые, почему лёд/вода/стекло прозрачные, блеск, отражение.
-- color_mix: {{"label": "ақ"}} — все цвета радуги сливаются в белый свет и попадают в глаз. Когда речь о том, что белый — смесь всех цветов.
-- magnify: {{"obj": "cloud", "inside": "drop", "label": "тамшы", "emotion": "surprised"}} — ЛУПА: большой предмет, внутри едва видны крошечные частицы; на слове из label наезжает лупа, и в линзе частицы видны крупно. Для «оно состоит из очень мелких…»: облако из капель, снег из кристаллов (obj snowflake/ice, inside snowflake), вещество из атомов (inside atom).
-ПАРАМЕТРЫ — ТОЛЬКО ПЕРЕЧИСЛЕННЫЕ ВЫШЕ. Не придумывай своих полей: завод их не понимает и молча пропустит.
-
-ОБЪЕКТЫ (только эти!): {", ".join(OBJECTS)}.
-Объект должен честно иллюстрировать сказанное (например, не используй fire для заката, не используй rainbow, если речь о смешении цветов в белый). Если подходящего нет — "question" или шаблон без объектов.
-РАЗМЕР: у любого объекта можно задать размер — "size" (в compare/process/fact/reflect) или "sizes" (в show): "tiny", "small", "normal", "big". Если в тексте предмет маленький (тамшы, кристалл, атом) рядом с большим — сделай его small или tiny, чтобы картинка не спорила со словами.
-Одна идея на сцену: один крупный объект понятнее трёх мелких. Объекты в кадре «живые» (снежинка вращается, глаз моргает, облако плывёт, электроны летают) и появляются в момент, когда их называют, поэтому подпись объекта бери из слов фразы.
-Эмоции Зерека: {", ".join(EMOTIONS)}.
+%CAPS%
+Эмоции Зерека: %EMOTIONS%.
 
 ОТВЕТ — ТОЛЬКО JSON без пояснений и без markdown:
-{{
+{
   "title": "тема на казахском",
   "youtube_title": "название для YouTube, до 60 символов, на казахском, в конце #shorts",
   "description": "описание на казахском, 2–3 предложения + 3–5 хэштегов",
   "tags": ["5–10 тегов на казахском и русском"],
   "fact_check": "для автора, на РУССКОМ: ключевые утверждения и насколько они надёжны",
-  "missing": ["объекты, которых не хватило в библиотеке для честной картинки, на русском (например: лист дерева, часы). Пусто, если всего хватило"],
-  "scenes": [ {{"template": "hook", "voice": "...", "params": {{...}}}}, ... ]
-}}
+  "missing": ["чего не хватило заводу для честной картинки, на русском. Пусто, если всего хватило"],
+  "look_request": "только если автор просит изменить общий вид ВСЕХ роликов (размер субтитров, Зерека, фон, скорость) — его просьба своими словами; иначе не пиши",
+  "scenes": [ {"template": "hook", "voice": "...", "params": {...}}, ... ]
+}
 Если автор просит правку — верни ПОЛНЫЙ исправленный JSON того же формата."""
+
+
+def _caps():
+    from factory import icons
+    return (CAPABILITIES.replace("{SCENE_DOC}", SCENE_DOC.replace("{{", "{").replace("}}", "}"))
+            .replace("{ICONS}", icons.favorites_text()))
+
+
+CAPS = _caps()
+SYSTEM = SYSTEM_TPL.replace("%CAPS%", CAPS).replace("%EMOTIONS%", ", ".join(EMOTIONS))
 
 
 def call_claude(messages, system=SYSTEM, max_tokens=4000):
@@ -82,14 +136,52 @@ KNOWN_PARAMS = {
     "fact": {"exclaim", "text", "emotion", "obj", "objects", "size"}, "outro": {"text", "emotion"},
     "sky_scatter": set(), "reflect": {"obj", "mode", "label", "inside", "size", "left", "right", "emotion"},
     "color_mix": {"label", "emotion"}, "magnify": {"obj", "inside", "label", "emotion", "size"},
+    "scene": {"items", "actions", "zerek", "emotion", "backdrop"},
 }
+ITEM_KEYS = {"id", "obj", "text", "arrow", "ray", "size", "pos", "count", "spread", "label", "label_pos", "contains",
+             "appear", "how", "motion", "style", "color", "curved", "mode"}
+ACTION_KEYS = {"at", "do", "id", "to", "k", "size", "with", "count", "value", "text", "dur", "turns", "inside", "spread"}
+VERBS = {"show", "hide", "move", "grow", "shrink", "scale", "spin", "shake", "pulse", "flash", "highlight", "cross",
+         "check", "replace", "split", "gather", "magnify", "zoom", "zoom-out", "emotion", "say", "label", "color"}
+
+
+def obj_ok(name):
+    from factory import icons
+    return name in OBJECTS or bool(icons.resolve(name))
+
+
+def _check_scene(p, s, n):
+    """Проверка конструктора: неизвестное убираем и записываем в missing (автор и Claude в чате это увидят)."""
+    miss = s.setdefault("missing", [])
+    items = [it for it in (p.get("items") or []) if isinstance(it, dict)]
+    for it in items:
+        for k in [k for k in it if k not in ITEM_KEYS]:
+            it.pop(k)
+            miss.append(f"сцена {n}: свойство элемента «{k}»")
+        for k in ("obj", "contains"):
+            if it.get(k) is not None and not obj_ok(str(it[k])):
+                miss.append(f"предмет «{it[k]}»")
+    acts = []
+    for a in p.get("actions") or []:
+        if not isinstance(a, dict):
+            continue
+        if str(a.get("do", "")).lower() not in VERBS:
+            miss.append(f"сцена {n}: действие «{a.get('do')}»")
+            continue
+        for k in [k for k in a if k not in ACTION_KEYS]:
+            a.pop(k)
+            miss.append(f"сцена {n}: свойство действия «{k}»")
+        if a.get("with") is not None and not obj_ok(str(a["with"])):
+            miss.append(f"предмет «{a['with']}»")
+        acts.append(a)
+    p["items"], p["actions"] = items, acts
 
 
 def parse_script(text):
     s = _json_block(text)
     if not s.get("scenes"):
         raise ValueError("В сценарии нет сцен")
-    fix = lambda o: o if o in OBJECTS else "question"
+    fix = lambda o: o if o is not None and obj_ok(str(o)) else "question"
     for sc in s["scenes"]:
         if sc.get("template") not in TEMPLATES:
             sc["template"] = "show"
@@ -102,21 +194,58 @@ def parse_script(text):
                 p[side]["obj"] = fix(p[side].get("obj"))
         for st in p.get("steps", []) or []:
             st["obj"] = fix(st.get("obj"))
-        for k in ("obj", "inside"):
-            if p.get(k) is not None:
-                p[k] = fix(p[k])
+        if sc["template"] != "scene":
+            for k in ("obj", "inside"):
+                if p.get(k) is not None:
+                    p[k] = fix(p[k])
         if p.get("emotion") and p["emotion"] not in EMOTIONS:
             p.pop("emotion")
         for k in [k for k in p if k not in KNOWN_PARAMS.get(sc["template"], set())]:
             p.pop(k)       # выдуманный параметр — убираем и запоминаем как пожелание к заводу
             s.setdefault("missing", []).append(f"параметр «{k}» для сцены {sc['template']}")
+        if sc["template"] == "scene":
+            _check_scene(p, s, s["scenes"].index(sc) + 1)
+        if sc.get("transition") and sc["transition"] not in TRANSITIONS:
+            sc.pop("transition")
         sc["voice"] = str(sc.get("voice", "")).strip()
+    if s.get("missing"):
+        s["missing"] = list(dict.fromkeys(s["missing"]))[:15]
     return s
 
 
+def author_rules():
+    """Правила автора канала (/правило) — постоянные требования ко всем роликам."""
+    try:
+        from . import db
+        rules = db.kv_get("rules", []) or []
+    except Exception:
+        rules = []
+    if not rules:
+        return ""
+    return ("\n\nПРАВИЛА АВТОРА КАНАЛА (соблюдай всегда, они важнее общих советов):\n"
+            + "\n".join(f"- {r}" for r in rules))
+
+
+def system():
+    return SYSTEM + author_rules()
+
+
+def good_examples(n=4):
+    """Удачные сцены-конструкторы из одобренных роликов — агент учится на том, что понравилось автору."""
+    try:
+        from . import db
+        ex = db.kv_get("good_scenes", []) or []
+    except Exception:
+        ex = []
+    if not ex:
+        return ""
+    return ("\n\nПримеры удачных сцен-конструкторов из уже одобренных роликов (ориентир по стилю, не копируй):\n"
+            + "\n".join(json.dumps(e, ensure_ascii=False) for e in ex[-n:]))
+
+
 def write_script(topic):
-    messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»"}]
-    script = parse_script(call_claude(messages))
+    messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + good_examples()}]
+    script = parse_script(call_claude(messages, system=system()))
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -126,16 +255,18 @@ def revise(messages, request):
     messages = messages[-9:]
     while messages and messages[0]["role"] != "user":
         messages.pop(0)
-    script = parse_script(call_claude(messages))
+    script = parse_script(call_claude(messages, system=system()))
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
 
-VISUAL_PREFIX = ("Правка по АНИМАЦИИ (что видно на экране): шаблоны сцен, объекты, подписи, заголовки, "
-                 "эмоции Зерека, переходы между сценами (поле сцены \"transition\": zoom, slide, flash или spark). "
-                 "Текст фраз (voice) НЕ меняй, если об этом прямо не просят — голос уже может быть записан. "
-                 "Если просьбу нельзя выполнить имеющимися шаблонами и объектами — сделай максимально близко "
-                 "и коротко напиши в fact_check, что именно не получилось. Просьба: ")
+VISUAL_PREFIX = ("Правка по АНИМАЦИИ (что видно на экране). Текст фраз (voice) НЕ меняй, если об этом прямо не просят — "
+                 "голос уже может быть записан. Почти любую правку можно сделать конструктором scene: переписать нужную "
+                 "сцену в scene с элементами и действиями (размеры, места, порядок появления по словам, движение, "
+                 "превращения, лупа, стрелки, лучи, значки icon:...). Остальные сцены оставь как есть. "
+                 "Если правка про общий вид ВСЕХ роликов (субтитры, размер Зерека, фон, скорость) — заполни look_request. "
+                 "Если чего-то нельзя сделать даже конструктором — сделай максимально близко и запиши в missing, чего не "
+                 "хватило. Просьба: ")
 
 
 def format_script(s, pid=None):
@@ -151,10 +282,17 @@ def format_script(s, pid=None):
             vis += f": {p['left']['obj']} vs {p['right']['obj']}"
         if p.get("steps"):
             vis += ": " + " → ".join(x["obj"] for x in p["steps"])
+        if sc["template"] == "scene":
+            things = [str(x.get("obj") or (("«" + str(x["text"])[:14] + "»") if x.get("text") else "")
+                          or ("стрелка" if x.get("arrow") else "луч" if x.get("ray") else ""))
+                      for x in p.get("items", [])]
+            things = [t.replace("icon:", "") for t in things if t]
+            acts = [str(x.get("do")) for x in p.get("actions", [])]
+            vis += (": " + ", ".join(things[:5]) if things else "") + (f" ({', '.join(acts[:4])})" if acts else "")
         t += f"{num[i] if i < len(num) else str(i + 1) + '.'} [{vis}]\n{sc['voice']}\n\n"
     t += f"📺 {s.get('youtube_title', '')}\n\n🔎 Проверка фактов:\n{s.get('fact_check', '—')}\n\n"
     if s.get("missing"):
-        t += "🎨 Не хватило объектов: " + ", ".join(s["missing"]) + " (/дорисовать — список)\n\n"
+        t += "🎨 Заводу не хватило: " + ", ".join(s["missing"][:6]) + " (/дорисовать — список)\n\n"
     t += "✏️ Правка — ОТВЕТЬ на это сообщение текстом."
     return t
 
@@ -162,8 +300,9 @@ def format_script(s, pid=None):
 PLAN_SYSTEM = """Ты составляешь контент-план детского научного канала «Ғылым әлемі» (казахский язык, дети 8–12 лет).
 Темы — простые вопросы ребёнка «Неге…?», «Қалай…?», которые связаны со школьной программой РК
 («Жаратылыстану», «Дүниетану», начальная физика, биология, география) и с текущим сезоном.
-Каждая тема должна хорошо показываться простой анимацией: солнце, Земля, вода, облака, снег, лёд, огонь,
-растения, магнит, молния, звёзды, свет, атомы, термометр, глаз.
+Каждая тема должна хорошо показываться анимацией: у завода свои рисунки (солнце, Земля, вода, облака, снег, лёд,
+огонь, растения, магнит, молния, звёзды, свет, атомы, термометр, глаз) и 1280 значков — животные, еда, части тела,
+приборы, транспорт, погода, природа. Избегай тем, где главное нельзя показать предметами (абстрактная математика).
 Ответ — ТОЛЬКО JSON-массив строк на РУССКОМ языке, без пояснений."""
 
 

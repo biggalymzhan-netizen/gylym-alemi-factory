@@ -3,6 +3,7 @@
 Чтобы добавить объект: напиши функцию и добавь её в LIBRARY.
 """
 from .style import *
+from . import icons as ICONS
 
 
 def sun():
@@ -150,9 +151,35 @@ LIBRARY = {
 }
 
 
+_ICON_CACHE = {}
+
+
+def icon(slug):
+    """Значок из библиотеки (Fluent, перекрашен в цвета канала) + лёгкое свечение, чтобы читался на тёмном фоне."""
+    if slug not in _ICON_CACHE:                     # SVG читаем один раз, дальше — копии (быстро при count: 30)
+        _ICON_CACHE[slug] = SVGMobject(ICONS.path(slug)).scale_to_fit_height(2.0)
+    svg = _ICON_CACHE[slug].copy()
+    g = VGroup(glow(max(svg.width, svg.height) * 0.42, WHITE, layers=16, max_op=0.10).move_to(svg), svg)
+    g.icon_slug = slug
+    return g
+
+
+def exists(name):
+    return name in LIBRARY or bool(ICONS.resolve(name))
+
+
 def make(name):
-    f = LIBRARY.get(name, question)
-    return f()
+    """Свой объект по имени или значок из библиотеки ("icon:leaf" или просто английское слово)."""
+    name = str(name or "")
+    if name in LIBRARY:
+        return LIBRARY[name]()
+    slug = ICONS.resolve(name)
+    if slug and os.path.exists(ICONS.path(slug)):
+        try:
+            return icon(slug)
+        except Exception:
+            pass
+    return question()
 
 
 # ---------------- «ЖИВЫЕ» ОБЪЕКТЫ ----------------
@@ -165,6 +192,8 @@ def _tick(m, dt):
 
 
 def pulse(mob, amp=0.05, speed=2.0, phase=0.0):
+    amp *= MOTION
+
     def up(m, dt):
         k = 1 + amp * np.sin(speed * _tick(m, dt) + phase)
         m.scale(k / getattr(m, "pk_", 1.0))
@@ -174,12 +203,15 @@ def pulse(mob, amp=0.05, speed=2.0, phase=0.0):
 
 
 def spin(mob, speed=0.4):
+    speed *= MOTION
     mob.add_updater(lambda m, dt: m.rotate(speed * dt))
     return mob
 
 
 def wobble(mob, amp=0.08, speed=2.0, pivot=None):
     """Покачивание; pivot(m) -> точка опоры (по умолчанию центр)."""
+    amp *= MOTION
+
     def up(m, dt):
         a = amp * np.sin(speed * _tick(m, dt))
         m.rotate(a - getattr(m, "pa_", 0.0), about_point=pivot(m) if pivot else m.get_center())
@@ -189,6 +221,8 @@ def wobble(mob, amp=0.08, speed=2.0, pivot=None):
 
 
 def drift(mob, amp=0.25, speed=0.8):
+    amp *= MOTION
+
     def up(m, dt):
         x = amp * np.sin(speed * _tick(m, dt))
         m.shift(RIGHT * (x - getattr(m, "px_", 0.0)))
@@ -310,8 +344,34 @@ ALIVE = {
 }
 
 
+def _icon_alive(g):
+    """Характерное движение значка по его имени; по умолчанию — лёгкое «дыхание»."""
+    s = g.icon_slug
+    has = lambda *ws: any(w in s.split("_") for w in ws)
+    if has("snowflake", "gear", "atom", "cyclone", "dizzy", "recycling"):
+        spin(g[1], 0.5)
+    elif has("sun", "star", "glowing", "sparkles", "bulb", "gem"):
+        pulse(g, 0.07, 2.4)
+    elif has("cloud", "fog", "fish", "whale", "dolphin", "boat", "sailboat", "ship", "airplane", "balloon"):
+        drift(g, 0.25, 0.8)
+    elif has("leaf", "tree", "seedling", "herb", "tulip", "sunflower", "cactus", "plant", "clover", "flower"):
+        wobble(g, 0.06, 1.6, pivot=lambda m: m.get_bottom())
+    elif has("fire", "candle", "flame"):
+        pulse(g, 0.06, 9.0)
+    elif has("heart", "lungs"):
+        pulse(g, 0.08, 6.0)
+    elif has("clock", "bell", "stopwatch", "hourglass", "alarm"):
+        wobble(g, 0.08, 5.0)
+    elif has("butterfly", "bee", "honeybee", "bird", "bat", "eagle", "owl", "rocket", "comet", "satellite"):
+        wobble(g, 0.1, 3.0)
+    else:
+        pulse(g, 0.035, 2.0)
+
+
 def alive(name, g):
     f = ALIVE.get(name)
     if f:
         f(g)
+    elif hasattr(g, "icon_slug"):
+        _icon_alive(g)
     return g

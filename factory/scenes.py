@@ -17,6 +17,12 @@ from .style import *
 from . import objects as OBJ
 
 register_fonts()
+WARNINGS = []          # что завод не понял в сценарии — бот покажет автору и добавит в /дорисовать
+
+
+def warn(msg):
+    if msg not in WARNINGS:
+        WARNINGS.append(msg)
 
 
 def zerek(emotion="happy", height=4.5):
@@ -121,7 +127,31 @@ def tr_spark(s, rest):
     s.remove(u, trail)
 
 
-TRANSITIONS = {"slide": tr_slide, "zoom": tr_zoom, "flash": tr_flash, "spark": tr_spark}
+def tr_fade(s, rest):
+    """Мягкое растворение."""
+    s.play(*[FadeOut(m) for m in rest], run_time=0.45)
+
+
+def tr_cut(s, rest):
+    """Без перехода — резкая смена кадра."""
+    s.remove(*rest)
+
+
+TRANSITIONS = {"slide": tr_slide, "zoom": tr_zoom, "flash": tr_flash, "spark": tr_spark, "fade": tr_fade,
+               "cut": tr_cut}
+
+
+class _Speed:
+    """Все переходы быстрее/медленнее по настройке transition_speed."""
+    def __init__(self, s):
+        self.s = s
+
+    def __getattr__(self, k):
+        return getattr(self.s, k)
+
+    def play(self, *a, **kw):
+        kw["run_time"] = kw.get("run_time", 1.0) / max(0.3, LOOK["transition_speed"])
+        return self.s.play(*a, **kw)
 
 
 def pick_transition(scenes, i):
@@ -143,7 +173,7 @@ def pick_transition(scenes, i):
 
 def t_hook(s, p, dur):
     z = zerek(p.get("emotion", "thinking"), 4.6).move_to(DOWN * 0.5)
-    title = title_text(p.get("title", ""), size=84).move_to(UP * 4.9)
+    title = title_text(p.get("title", ""), size=LOOK["hook_title_size"]).move_to(UP * 4.9)
     q = OBJ.question().scale(0.7).move_to(UP * 2.6 + RIGHT * 2.9)
     s.play(FadeIn(z, shift=UP * 1.2, scale=0.7), run_time=0.6, rate_func=rate_functions.ease_out_back)
     s.play(Write(title), FadeIn(q, scale=0.3), run_time=0.8)
@@ -159,9 +189,13 @@ CONTENT_H = 8.0        # высота зоны объектов
 
 def buddy(s, emotion="happy"):
     """Маленький Зерек в правом нижнем углу — «рассказывает» сцену."""
-    z = zerek(emotion if emotion in ("happy", "thinking", "aha", "surprised", "laugh") else "happy", 1.8)
-    z.move_to(RIGHT * 3.3 + DOWN * 2.65)
-    s.play(FadeIn(z, shift=LEFT * 1.2), run_time=0.35, rate_func=rate_functions.ease_out_back)
+    z = zerek(emotion if emotion in ("happy", "thinking", "aha", "surprised", "laugh") else "happy",
+              LOOK["buddy_size"])
+    side = 1 if LOOK["buddy_side"] == "right" else -1
+    # стоит прямо над субтитрами (их высота зависит от размера шрифта в /вид)
+    sub_top = LOOK["subtitle_y"] + (0.0106 * LOOK["subtitle_size"] * 2 + 0.63) / 2
+    z.move_to(RIGHT * side * (4.2 - z.width / 2 - 0.15) + UP * (sub_top + 0.15 + z.height / 2))
+    s.play(FadeIn(z, shift=LEFT * 1.2 * side), run_time=0.35, rate_func=rate_functions.ease_out_back)
     bob(z, 0.05, 2.0, 0.7)
     return z, 0.35
 
@@ -197,10 +231,11 @@ def core_of(o):
 SIZES = {"tiny": 0.4, "small": 0.6, "normal": 1.0, "big": 1.3}
 
 
-def obj_live(name, label, height, size=56, max_w=7.0, scale="normal"):
+def obj_live(name, label, height, size=None, max_w=7.0, scale="normal"):
     """Объект нужной высоты (без учёта свечения) + подпись + невидимая рамка для раскладки.
     scale: tiny / small / normal / big — во сколько раз меньше/больше обычного."""
-    height *= SIZES.get(scale or "normal", 1.0)
+    height *= SIZES.get(scale or "normal", 1.0) * LOOK["object_scale"]
+    size = size or LOOK["label_size"]
     o = OBJ.make(name)
     c = core_of(o)
     k = height / max(c.height, 0.01)
@@ -348,9 +383,31 @@ def particles_in(obj, name, n=5, seed=4):
     return pts
 
 
-def light_hit(s, obj, sun_pt, mode, ray_len=3.4, inside=None):
-    """Луч от солнца к объекту; mode='scatter' — разлетается во все стороны, 'pass' — проходит насквозь.
-    inside — название мелких частиц внутри (например drop в cloud): свет рассеивается на каждой."""
+def sparks_from(s, pts, reach=(1.8, 2.6)):
+    """От каждой частицы отлетают 3 светящиеся искорки (форма частицы не меняется — не «звёздочка»)."""
+    rnd = random.Random(11)
+    sparks, moves = VGroup(), []
+    for pp in pts:
+        pc = pp.get_center()
+        for j in range(3):
+            a = rnd.uniform(0, TAU)
+            d = np.array([np.cos(a), np.sin(a), 0])
+            sp = VGroup(glow(0.16, GLOW, layers=8, max_op=0.9), Dot(radius=0.07, color=GLOW))  # голубые — видно на белом
+            sp.move_to(pc + d * max(pp.height, 0.1) * 0.6)
+            sparks.add(sp)
+            moves.append(sp.animate(rate_func=rate_functions.ease_out_sine).move_to(
+                pc + d * rnd.uniform(*reach)).set_opacity(0))
+    s.add(sparks)
+    s.play(*[pp.animate.scale(1.25) for pp in pts], run_time=0.15)
+    s.play(*moves, *[pp.animate.scale(0.8) for pp in pts], run_time=0.9)
+    s.remove(sparks)
+
+
+def light_hit(s, obj, sun_pt, mode, ray_len=3.4, inside=None, particles=None):
+    """Луч от солнца к объекту; mode='scatter' — разлетается во все стороны, 'pass' — проходит насквозь,
+    'plain' — просто луч до предмета.
+    inside — название мелких частиц внутри (например drop в cloud): свет рассеивается на каждой;
+    particles — уже нарисованные частицы (конструктор сцен)."""
     core = core_of(obj)
     c, w = core.get_center(), core.width
     d = (c - sun_pt) / np.linalg.norm(c - sun_pt)
@@ -358,6 +415,8 @@ def light_hit(s, obj, sun_pt, mode, ray_len=3.4, inside=None):
     b1 = beam(sun_pt, hit)
     s.play(Create(b1), run_time=0.7, rate_func=rate_functions.ease_in_sine)
     out = VGroup(b1)
+    if mode == "plain":
+        return out
     if mode == "pass":
         b2 = beam(hit, c + d * (w * 0.5 + ray_len * 0.9))
         s.play(Create(b2), run_time=0.5, rate_func=linear)
@@ -366,26 +425,12 @@ def light_hit(s, obj, sun_pt, mode, ray_len=3.4, inside=None):
         flash = glow(w * 0.16, WHITE, layers=20, max_op=0.55, spread=0.9).move_to(c)
         r0 = w * 0.42
         rays = scatter_rays(c, r0=r0, r1=r0 + ray_len, white=True)   # белый свет разлетается белым
-        if inside in OBJ.LIBRARY:
+        if particles is not None:
+            sparks_from(s, particles)
+        elif inside and OBJ.exists(inside):
             pts = particles_in(obj, inside)
             s.play(LaggedStart(*[FadeIn(pp, scale=0.3) for pp in pts], lag_ratio=0.15), run_time=0.6)
-            # от каждой капли отлетают 3 светящиеся искорки (форма капли остаётся каплей — не «звёздочка»)
-            rnd = random.Random(11)
-            sparks, moves = VGroup(), []
-            for k, pp in enumerate(pts):
-                pc = pp.get_center()
-                for j in range(3):
-                    a = rnd.uniform(0, TAU)
-                    d = np.array([np.cos(a), np.sin(a), 0])
-                    sp = VGroup(glow(0.16, GLOW, layers=8, max_op=0.9), Dot(radius=0.07, color=GLOW))  # голубые — видно на белом
-                    sp.move_to(pc + d * pp.height * 0.6)
-                    sparks.add(sp)
-                    moves.append(sp.animate(rate_func=rate_functions.ease_out_sine).move_to(
-                        pc + d * rnd.uniform(1.8, 2.6)).set_opacity(0))
-            s.add(sparks)
-            s.play(*[pp.animate.scale(1.25) for pp in pts], run_time=0.15)
-            s.play(*moves, *[pp.animate.scale(0.8) for pp in pts], run_time=0.9)
-            s.remove(sparks)
+            sparks_from(s, pts)
             out.add(pts)
         s.play(FadeIn(flash, scale=0.3), run_time=0.2)
         s.play(LaggedStart(*[Create(r) for r in rays], lag_ratio=0.05), flash.animate.scale(0.7),
@@ -489,42 +534,30 @@ def fill_color_of(o, default=SNOW):
     return default
 
 
-def t_magnify(s, p, dur):
-    """Лупа: большой предмет (облако) с крошечными частицами (каплями) внутри; лупа наезжает,
-    и в линзе частицы видны крупно. params: {"obj": "cloud", "inside": "drop", "label": "тамшы"}"""
-    name = p.get("obj") if p.get("obj") in OBJ.LIBRARY else "cloud"
-    inner = p.get("inside") if p.get("inside") in OBJ.LIBRARY else "drop"
-    z, used = buddy(s, p.get("emotion", "surprised"))
-    o = put(obj_live(name, "", 4.2, scale=p.get("size")), UP * 3.0)
-    core = core_of(o.obj)
+def tiny_field(core, inner, rest, n=22, seed=7):
+    """Крошечные частицы inner по всему предмету core + 5 частиц под точкой rest (их покажет лупа)."""
     c, w, h = core.get_center(), core.width, core.height
-    R, K = 1.35, 4.0                                 # радиус линзы и увеличение
     tiny_h = min(w, h) * 0.05                        # «очень мелкие» — едва видны
-    rest = c + RIGHT * w * 0.08 + DOWN * h * 0.02    # куда встанет линза
-    rnd = random.Random(7)
+    rnd = random.Random(seed)
 
     def tiny_at(pt):
         m = OBJ.make(inner)
         m.scale(tiny_h / max(core_of(m).height, 0.01)).move_to(pt)
         return m
-    # фон из крошечных частиц по всему предмету + 5 частиц прямо под линзой (их и увеличим)
     field = VGroup(*[tiny_at(c + np.array([rnd.uniform(-0.36, 0.36) * w, rnd.uniform(-0.28, 0.28) * h, 0]))
-                     for _ in range(22)])
+                     for _ in range(n)])
     pattern = [(-0.17, 0.1), (0.12, 0.17), (0.0, -0.05), (-0.12, -0.18), (0.18, -0.12)]
     under = VGroup(*[tiny_at(rest + np.array([dx, dy, 0])) for dx, dy in pattern])
-    s.play(FadeIn(o.obj, scale=0.6), run_time=0.6)
-    s.play(FadeIn(field), FadeIn(under), run_time=0.4)
-    used += 1.0
-    for i, f in enumerate(field):          # крошечные капли чуть мерцают — кадр живой, пока лупа не приехала
+    for i, f in enumerate(field):          # чуть мерцают — кадр живой
         f.add_updater(lambda m, dt, i=i: m.set_opacity(0.55 + 0.45 * np.sin(3 * OBJ._tick(m, dt) + i)))
-    # лупа появляется, когда в речи звучит подпись (например «тамшы»), иначе к трети фразы
-    t = cue_times(p.get("_sub", ""), ["", p.get("label", "")], dur, 2)[1]
-    used = wait_until(s, used, min(max(t - 0.9, used), dur * 0.45))
-    mg = magnifier(R).move_to(rest + RIGHT * 5.5 + UP * 2.5)      # заезжает справа сверху — мимо Зерека
+    return field, under, pattern, tiny_at
+
+
+def lens_show(s, rest, under, pattern, tiny_at, fill, R=1.35, K=4.0):
+    """Лупа заезжает справа сверху к точке rest, и в линзе частицы вырастают в K раз."""
+    mg = magnifier(R).move_to(rest + RIGHT * 5.5 + UP * 2.5)
     s.play(mg.animate(path_arc=0.5).move_to(rest), run_time=0.9, rate_func=rate_functions.ease_out_cubic)
-    used += 0.9
-    # «внутри линзы» — фон цвета предмета закрывает мелочь, частицы вырастают в K раз
-    disc = Circle(radius=R - 0.05, stroke_width=0, fill_color=fill_color_of(o.obj), fill_opacity=1).move_to(rest)
+    disc = Circle(radius=R - 0.05, stroke_width=0, fill_color=fill, fill_opacity=1).move_to(rest)
     big = VGroup(*[tiny_at(rest + np.array([dx, dy, 0]) * K).scale(K) for dx, dy in pattern])
     grow = [Transform(u.copy(), b) for u, b in zip(under, big)]
     s.add(disc, mg)
@@ -534,11 +567,32 @@ def t_magnify(s, p, dur):
     s.remove(*[g.mobject for g in grow])
     s.add(big)
     s.bring_to_front(mg)
-    used += 0.95
     for i, b in enumerate(big):
         bob(b, 0.04, 2.0, i)
-    OBJ.drift(VGroup(disc, big, mg), 0.15, 0.9)     # лупа чуть «ведёт» по облаку
-    grp = VGroup(o, field, under, disc, big, mg, z)
+    OBJ.drift(VGroup(disc, big, mg), 0.15, 0.9)     # лупа чуть «ведёт» по предмету
+    return VGroup(disc, big, mg)
+
+
+def t_magnify(s, p, dur):
+    """Лупа: большой предмет (облако) с крошечными частицами (каплями) внутри; лупа наезжает,
+    и в линзе частицы видны крупно. params: {"obj": "cloud", "inside": "drop", "label": "тамшы"}"""
+    name = p.get("obj") if OBJ.exists(p.get("obj")) else "cloud"
+    inner = p.get("inside") if OBJ.exists(p.get("inside")) else "drop"
+    z, used = buddy(s, p.get("emotion", "surprised"))
+    o = put(obj_live(name, "", 4.2, scale=p.get("size")), UP * 3.0)
+    core = core_of(o.obj)
+    c, w, h = core.get_center(), core.width, core.height
+    rest = c + RIGHT * w * 0.08 + DOWN * h * 0.02    # куда встанет линза
+    field, under, pattern, tiny_at = tiny_field(core, inner, rest)
+    s.play(FadeIn(o.obj, scale=0.6), run_time=0.6)
+    s.play(FadeIn(field), FadeIn(under), run_time=0.4)
+    used += 1.0
+    # лупа появляется, когда в речи звучит подпись (например «тамшы»), иначе к трети фразы
+    t = cue_times(p.get("_sub", ""), ["", p.get("label", "")], dur, 2)[1]
+    used = wait_until(s, used, min(max(t - 0.9, used), dur * 0.45))
+    lens = lens_show(s, rest, under, pattern, tiny_at, fill_color_of(o.obj))
+    used += 1.85
+    grp = VGroup(o, field, under, lens, z)
     if p.get("label"):
         lb = label_text(p["label"], size=60, max_w=4.0).next_to(core, DOWN, buff=0.35)   # под облаком, на тёмном
         s.play(FadeIn(lb, scale=1.3), run_time=0.3)
@@ -556,7 +610,7 @@ def t_fact(s, p, dur):
     obj = None
     if not p.get("obj") and p.get("objects"):          # агент иногда пишет objects вместо obj — понимаем оба
         p["obj"] = p["objects"][0]
-    if p.get("obj") in OBJ.LIBRARY:
+    if p.get("obj") and OBJ.exists(p.get("obj")):
         z = zerek(p.get("emotion", "surprised"), 3.2).move_to(DOWN * 1.0 + RIGHT * 1.7)
         obj = put(obj_live(p["obj"], "", 2.4, scale=p.get("size")), DOWN * 0.6 + LEFT * 2.0)
     else:
@@ -644,6 +698,16 @@ TEMPLATES = {"hook": t_hook, "show": t_show, "compare": t_compare, "process": t_
              "reflect": t_reflect, "color_mix": t_color_mix, "magnify": t_magnify}
 
 
+def t_fallback(s, p, dur):
+    """Запасная сцена, если шаблон сломался: Зерек думает, чтобы ролик всё равно собрался."""
+    z = zerek("thinking", 3.6).move_to(UP * 1.6)
+    q = OBJ.question().scale(0.6).move_to(UP * 4.6 + RIGHT * 2.2)
+    s.play(FadeIn(z, scale=0.7), FadeIn(q, scale=0.3), run_time=0.5)
+    bob(z, 0.06, 1.8)
+    bob(q, 0.12, 2.4, 1.0)
+    return VGroup(z, q), 0.5
+
+
 class Short(Scene):
     def construct(self):
         job = json.load(open(os.environ.get("JOB_FILE", "build/job.json"), encoding="utf-8"))
@@ -655,10 +719,25 @@ class Short(Scene):
                 self.add_sound(sc["audio"])
             sub = karaoke_subtitle(sc.get("sub", ""), dur) if sc.get("sub") else VGroup()
             self.add_foreground_mobject(sub)
-            fn = TEMPLATES.get(sc.get("template"), t_show)
+            name = sc.get("template")
+            fn = TEMPLATES.get(name, t_show)
+            if name not in TEMPLATES:
+                warn(f"сцена {i + 1}: нет шаблона «{name}» — показал как «show»")
             params = dict(sc.get("params") or {})
             params["_sub"] = sc.get("sub", "")
-            grp, used = fn(self, params, dur)
+            params["_scene"] = i + 1
+            t0 = self.renderer.time
+            before = set(map(id, self.mobjects))
+            try:
+                fn(self, params, dur)
+            except Exception as e:
+                # шаблон сломался — убираем его остатки и показываем запасную сцену, ролик всё равно соберётся
+                import traceback
+                traceback.print_exc()
+                warn(f"сцена {i + 1} ({name}): ошибка «{e}» — показана запасная сцена")
+                self.remove(*[m for m in self.mobjects if id(m) not in before and m is not sub])
+                t_fallback(self, params, dur)
+            used = self.renderer.time - t0          # сколько секунд реально заняла анимация
             self.wait(max(0.1, dur - used))
             # убираем всё, что появилось в сцене (кроме фона и звёзд)
             rest = [m for m in list(self.mobjects) + list(self.foreground_mobjects) if m is not bg and m is not stars]
@@ -671,8 +750,23 @@ class Short(Scene):
                     self.play(*[FadeOut(m) for m in rest], run_time=0.5)
                 else:
                     kind = pick_transition(job["scenes"], i)
-                    self.add_sound(whoosh_path(), gain=-12 if kind == "slide" else -9)
-                    TRANSITIONS[kind](self, rest)
+                    if kind != "cut":
+                        self.add_sound(whoosh_path(), gain=-12 if kind == "slide" else -9)
+                    TRANSITIONS[kind](_Speed(self), rest)
             self.remove(*rest)
             self.foreground_mobjects = []
         self.wait(0.3)
+        try:
+            out = os.path.join(os.environ.get("BUILD_DIR", "build"), "warnings.json")
+            json.dump(WARNINGS, open(out, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+
+
+def t_scene(s, p, dur):
+    """Конструктор сцен — отдельным модулем builder.py (он пользуется помощниками отсюда)."""
+    from .builder import t_scene as build
+    return build(s, p, dur)
+
+
+TEMPLATES["scene"] = t_scene

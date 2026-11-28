@@ -33,12 +33,18 @@ HELP = """🐆 Ғылым әлемі — команды
 
 Правка сценария — ответь (reply) на сообщение со сценарием.
 👀 Превью — посмотреть анимацию без голоса (кнопка под сценарием).
-Правка анимации — ответь текстом на превью или на готовое видео.
+Правка анимации — ответь текстом на превью или на готовое видео, своими словами:
+«капли сделай крошечными внутри облака и наведи лупу», «на слове мұз вода пусть превратится в лёд»,
+«покажи часы», «стрелку от облака к земле», «пусть Зерек удивится». Завод умеет почти всё:
+1280 значков, любые места и размеры, появление на нужном слове, движение, превращения, лупа, лучи, стрелки.
 
-Контроль:
+Контроль и вид:
 после каждого превью и видео приходит проверка («🔍 Контролёр») — кнопка «🛠 Исправить по замечаниям»
+/автопилот 2 — контролёр и агент сами исправляют важное до 2 кругов, превью приходит уже исправленным (0 — выкл)
+/вид — общий вид всех роликов (субтитры, Зерек, фон, скорость…); изменить — ответь на сообщение своими словами
+/правило <текст> — требование ко всем роликам (сценарист и контролёр учитывают всегда); /правила — список
 /контроль — вкл/выкл проверку глазами Claude (технические проверки всегда)
-/дорисовать — каких объектов не хватало агенту
+/дорисовать — чего не хватило заводу (пришли этот список Claude в чат — доделает пачкой)
 /копия — прислать резервную копию базы
 
 Обновление бота (можно с телефона):
@@ -118,6 +124,31 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.batch, num_arg(text, 7))
     elif cmd in ("/план", "/plan"):
         await run(svc.plan, num_arg(text, 30))
+    elif cmd in ("/правило", "/rule"):
+        parts = text.split(maxsplit=2)
+        if len(parts) >= 3 and parts[1].lower() in ("удалить", "delete", "del"):
+            try:
+                svc.del_rule(int(parts[2]))
+            except ValueError:
+                ui.send("Пример: /правило удалить 2")
+        else:
+            svc.add_rule(text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else "")
+    elif cmd in ("/правила", "/rules"):
+        svc.list_rules()
+    elif cmd in ("/вид", "/look"):
+        if len(text.split()) > 1 and text.split()[1].lower() in ("сброс", "reset"):
+            svc.look_reset()
+        elif len(text.split()) > 1:
+            await run(svc.look_change, text.split(None, 1)[1])
+        else:
+            svc.look_show()
+    elif cmd in ("/автопилот", "/autopilot"):
+        parts = text.split()
+        try:
+            n = int(parts[1]) if len(parts) > 1 else (0 if svc.autopilot_rounds() else 2)
+        except ValueError:
+            n = 2
+        svc.set_autopilot(n)
     elif cmd in ("/контроль", "/review"):
         svc.toggle_review()
     elif cmd in ("/дорисовать", "/missing"):
@@ -151,6 +182,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"• {t} ({s})" for _, t, s, _ in sheets.rows_with_status("Сценарий", "Озвучка", "Монтаж")) or "ничего")))
     elif cmd:
         ui.send("Не знаю такую команду. /help")
+    elif msg.reply_to_message and msg.reply_to_message.message_id == db.kv_get("look_msg_id"):
+        await run(svc.look_change, text)
     elif msg.reply_to_message:
         p, kind = db.by_any_msg(msg.reply_to_message.message_id)
         if p:
@@ -296,6 +329,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await run(svc.later, pid)
+    elif act == "rule":
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        svc.rule_from_remark(pid)
     elif act == "autofix":
         try:
             await q.edit_message_reply_markup(reply_markup=None)
@@ -325,7 +364,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 MENU = [("help", "Все команды"), ("shorts", "Сценарий по теме: /shorts Тема"), ("plan", "Контент-план: /plan 30"),
         ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос для одобренных"), ("stop", "Пауза записи"),
         ("queue", "Что в работе и готовое"), ("list", "Идеи в очереди"), ("review", "Вкл/выкл проверку Claude"),
-        ("missing", "Каких объектов не хватало"), ("version", "Версия бота"), ("update", "Обновить с GitHub"),
+        ("missing", "Чего не хватало заводу"), ("look", "Общий вид роликов"), ("rules", "Правила для всех роликов"), ("autopilot", "Автопилот качества"), ("version", "Версия бота"), ("update", "Обновить с GitHub"),
         ("rollback", "Откатить обновление"), ("backup", "Резервная копия базы")]
 
 

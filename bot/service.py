@@ -15,6 +15,10 @@ import threading
 import traceback
 
 from . import agent, config as C, db, ideas, review, sheets
+from factory import look as LOOK
+
+LOOK_FILE = os.path.join(C.DATA, "look.json")
+os.environ.setdefault("LOOK_FILE", LOOK_FILE)
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +102,9 @@ class Service:
             self.ui.send(f"⚠️ #{pid}: {e}")
             return
         self._note_missing(script)
+        lr = script.pop("look_request", None)
+        if lr:
+            self.look_change(str(lr))
         # голос сохраняем для фраз, текст которых не изменился
         old, voices = p["script"]["scenes"], list(p["voices"] or [])
         new_voices = [voices[i] if i < len(old) and i < len(voices) and voices[i]
@@ -123,6 +130,10 @@ class Service:
             self.ui.send(f"🏭 #{pid}: голос прежний — пересобираю видео с новой анимацией (5–10 минут).")
             return
         if visual:
+            db.kv_set(f"last_remark_{pid}", request)
+            if not request.startswith("Исправь по замечаниям контролёра"):
+                self.ui.send("📌 Если это пожелание для ВСЕХ роликов — запомню как правило, и повторять его не придётся.",
+                             kb([("📌 Сделать правилом", f"a|rule|{pid}")]))
             self.preview(pid)
 
     def batch(self, n):
@@ -162,11 +173,58 @@ class Service:
             return
         db.update(pid, stage="approved")
         sheets.set_status(p["row"], "Озвучка")
+        self._remember_good(p)
         if self.session():
             self.ui.send(f"👍 #{pid} одобрен и добавлен в текущую запись.")
             self._session_add(pid)
         else:
             self.ui.send(f"👍 #{pid} одобрен.", approved_buttons(pid))
+
+    def _remember_good(self, p):
+        try:
+            good = db.kv_get("good_scenes", []) or []
+            have = {g["voice"] for g in good}
+            for sc in (p.get("script") or {}).get("scenes", []):
+                if sc.get("template") == "scene" and sc["voice"] not in have:
+                    good.append({"voice": sc["voice"], "params": sc.get("params", {})})
+            db.kv_set("good_scenes", good[-12:])
+        except Exception as e:
+            log.warning("good scenes: %s", e)
+
+    # ---------------- ПРАВИЛА АВТОРА (/правило) ----------------
+    def add_rule(self, text):
+        text = " ".join(str(text).split())[:300]
+        if not text:
+            self.ui.send("Напиши правило: /правило капли всегда рисуй маленькими")
+            return
+        rules = db.kv_get("rules", []) or []
+        if text not in rules:
+            rules.append(text)
+        db.kv_set("rules", rules[-30:])
+        self.ui.send(f"📌 Запомнил правило для всех роликов:\n«{text}»\nТеперь его учитывают и сценарист, и контролёр. "
+                     "/правила — список.")
+
+    def list_rules(self):
+        rules = db.kv_get("rules", []) or []
+        if not rules:
+            self.ui.send("📌 Правил пока нет. Добавить: /правило <текст>, или кнопка «📌» после правки анимации.")
+            return
+        self.ui.send("📌 Правила для всех роликов:\n" + "\n".join(f"{i + 1}. {r}" for i, r in enumerate(rules)) +
+                     "\n\nУдалить: /правило удалить 2")
+
+    def del_rule(self, n):
+        rules = db.kv_get("rules", []) or []
+        if 1 <= n <= len(rules):
+            r = rules.pop(n - 1)
+            db.kv_set("rules", rules)
+            self.ui.send(f"🗑 Удалил правило: «{r}»")
+        else:
+            self.ui.send("Нет правила с таким номером. /правила — список.")
+
+    def rule_from_remark(self, pid):
+        text = db.kv_get(f"last_remark_{pid}")
+        if text:
+            self.add_rule(text)
 
     def later(self, pid):
         n = len(db.list_stage("approved"))
@@ -331,15 +389,9 @@ class Service:
             scenes.append(d)
         title = p["script"]["title"]
         if preview:
-            nxt = ([{"text": "✅ Одобрить", "callback_data": f"a|approve|{pid}"}] if p["stage"] == "review" else
-                   [{"text": "🎙 Записать", "callback_data": f"a|rec|{pid}"}] if p["stage"] == "approved" else [])
-            return {"title": title, "chat_id": C.TELEGRAM_CHAT_ID, "quality": "draft", "music": "none",
-                    "quiet": True, "scenes": scenes,
-                    "caption": f"👀 Превью #{pid} «{title}» — без голоса, тайминг примерный.\n"
-                               "🎨 Правка анимации — ОТВЕТЬ на это видео текстом, например: "
-                               "«в 2-й сцене вместо солнца покажи облако», «в 3-й сделай сравнение льда и воды», "
-                               "«Зерек в начале пусть удивляется».",
-                    "reply_markup": {"inline_keyboard": [nxt]} if nxt else None}
+            # превью не отправляет видео само: сначала его проверит контролёр (и автопилот, если включён)
+            return {"title": title, "chat_id": "", "quality": "draft", "music": "none",
+                    "quiet": True, "scenes": scenes}
         return {"title": title, "chat_id": C.TELEGRAM_CHAT_ID, "quality": "final", "scenes": scenes,
                 "caption": f"✅ #{pid} «{title}» — финал 1080p.\n"
                            "🎨 Правка анимации — ответь на это видео текстом (голос сохранится).",
@@ -369,14 +421,32 @@ class Service:
             finally:
                 self.renders.task_done()
 
-    def preview(self, pid):
+    def autopilot_rounds(self):
+        return int(db.kv_get("autopilot", 2) or 0)
+
+    def set_autopilot(self, n):
+        n = max(0, min(3, int(n)))
+        db.kv_set("autopilot", n)
+        self.ui.send("🤖 Автопилот качества: " + (
+            f"до {n} кругов. Контролёр сам находит важные замечания, агент исправляет, и ты получаешь уже исправленное превью."
+            if n else "выключен — превью приходит сразу, исправления по кнопке «🛠»."))
+
+    def preview(self, pid, auto_round=0, quiet=False):
         p = db.get(pid)
         if not p or p["stage"] not in ("review", "approved", "voiced", "ready"):
             return
+        db.kv_set(f"auto_{pid}", auto_round)
+        if auto_round == 0:
+            db.kv_set(f"auto_log_{pid}", [])
         self.renders.put((pid, "preview"))
+        if quiet:
+            return
         wait = self.renders.qsize() - 1
+        rounds = self.autopilot_rounds()
         self.ui.send(f"👀 Собираю превью #{pid} без голоса (1–3 минуты"
-                     + (f", перед ним в очереди: {wait}" if wait > 0 else "") + ")…")
+                     + (f", перед ним в очереди: {wait}" if wait > 0 else "") + ")…"
+                     + (f"\n🤖 Автопилот: контролёр проверит и при важных замечаниях исправит сам (до {rounds} кругов) "
+                        "— пришлю уже готовое." if rounds else ""))
 
     def render(self, pid, kind="final"):
         p = db.get(pid)
@@ -400,14 +470,14 @@ class Service:
                            capture_output=True, text=True, timeout=1800)
         m = re.search(r"TG_MSG_ID=(\d+)", r.stdout or "")
         ok = r.returncode == 0 and os.path.exists(out)
+        warnings = self._factory_warnings(os.path.join(work, "b", "warnings.json"))
+        job_done = os.path.join(work, "b", "job.json")
         if ok and preview:
-            if m:
-                db.update(pid, preview_msg_id=int(m.group(1)))
-            self.check_video(pid, out, os.path.join(work, "b", "job.json"), kind)
+            self.after_preview(pid, out, job_done, warnings)
             shutil.rmtree(work, ignore_errors=True)
         elif ok:
             db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
-            self.check_video(pid, out, os.path.join(work, "b", "job.json"), kind)
+            self.check_video(pid, out, job_done, kind, warnings)
             shutil.rmtree(work, ignore_errors=True)
         else:
             tail = (r.stderr or r.stdout or "")[-600:]
@@ -418,27 +488,119 @@ class Service:
                 db.update(pid, stage="voiced")
                 self.ui.send(f"❌ #{pid}: ошибка сборки.\n{tail}", kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
 
+    def _factory_warnings(self, path):
+        try:
+            w = json.load(open(path, encoding="utf-8"))
+        except Exception:
+            return []
+        if w:
+            have = db.kv_get("missing_objects", [])
+            for x in w:
+                x = "завод: " + x
+                if x not in have:
+                    have.append(x)
+            db.kv_set("missing_objects", have[-40:])
+        return w
+
+    def _send_video(self, path, caption, markup=None):
+        import requests
+        data = {"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption[:1000], "supports_streaming": "true"}
+        if markup:
+            data["reply_markup"] = json.dumps(markup)
+        try:
+            with open(path, "rb") as f:
+                r = requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendVideo", data=data,
+                                  files={"video": ("preview.mp4", f)}, timeout=180).json()
+            if r.get("ok"):
+                return r["result"]["message_id"]
+            log.warning("sendVideo: %s", r.get("description"))
+        except Exception as e:
+            log.warning("sendVideo: %s", e)
+        return None
+
+    def after_preview(self, pid, video, job_path, warnings):
+        """Превью собрано: контролёр смотрит; автопилот исправляет важное сам; автору — готовый результат."""
+        p = db.get(pid)
+        rnd = int(db.kv_get(f"auto_{pid}", 0) or 0)
+        rounds = self.autopilot_rounds()
+        res = self._review(pid, video, job_path, warnings)
+        fixable = res is not None and any(i.get("fix") or i.get("problem") for i in review.important(res))
+        if fixable and rnd < rounds and p and p["stage"] in ("review", "approved"):
+            log_ = db.kv_get(f"auto_log_{pid}", []) or []
+            log_ += [f"круг {rnd + 1}: " + (i.get("problem") or "") for i in review.important(res)][:4]
+            db.kv_set(f"auto_log_{pid}", log_)
+            self.ui.send(f"🤖 #{pid}: контролёр нашёл важное ({len(review.important(res))}) — исправляю сам, "
+                         f"круг {rnd + 1} из {rounds}…")
+            if self._silent_fix(pid, review.fix_request(res)):
+                self.preview(pid, auto_round=rnd + 1, quiet=True)
+                return
+        # отправляем превью автору
+        p = db.get(pid)
+        nxt = ([{"text": "✅ Одобрить", "callback_data": f"a|approve|{pid}"}] if p["stage"] == "review" else
+               [{"text": "🎙 Записать", "callback_data": f"a|rec|{pid}"}] if p["stage"] == "approved" else [])
+        cap = (f"👀 Превью #{pid} «{p['script']['title']}» — без голоса, тайминг примерный.\n"
+               "🎨 Правка анимации — ОТВЕТЬ на это видео текстом своими словами: что убрать, добавить, увеличить, "
+               "когда появиться, что во что превратиться.")
+        mid = self._send_video(video, cap, {"inline_keyboard": [nxt]} if nxt else None)
+        if mid:
+            db.update(pid, preview_msg_id=mid)
+        else:
+            self.ui.send(f"⚠️ #{pid}: превью собрано, но Telegram его не принял. Правку можно написать ответом на сценарий.",
+                         kb([("🔁 Превью ещё раз", f"a|preview|{pid}")]))
+        fixed = db.kv_get(f"auto_log_{pid}", []) or []
+        self._show_review(pid, res, "preview", fixed)
+
+    def _silent_fix(self, pid, request):
+        """Правка анимации без сообщений автору (для автопилота). Текст фраз не меняется."""
+        p = db.get(pid)
+        try:
+            script, msgs = agent.revise(p["messages"], agent.VISUAL_PREFIX + request)
+        except Exception as e:
+            log.warning("autofix: %s", e)
+            return False
+        old = p["script"]["scenes"]
+        if [s["voice"] for s in script["scenes"]] != [s["voice"] for s in old]:
+            # агент тронул текст — для автопилота это запрещено: оставляем прежний текст фраз
+            if len(script["scenes"]) != len(old):
+                log.warning("autofix: изменилось число сцен — пропускаю")
+                return False
+            for a, b in zip(script["scenes"], old):
+                a["voice"] = b["voice"]
+        self._note_missing(script)
+        script.pop("look_request", None)
+        db.update(pid, script=script, messages=msgs)
+        return True
+
     # ---------------- КОНТРОЛЁР ----------------
-    def check_video(self, pid, video, job_path, kind):
-        """Автопроверка после сборки: технические замеры + взгляд Claude на раскадровку."""
+    def _review(self, pid, video, job_path, warnings=None):
         p = db.get(pid)
         try:
             job = json.load(open(job_path, encoding="utf-8")) if os.path.exists(job_path) else None
-            res = review.review(video, p["script"], job, use_ai=db.kv_get("review_ai", True))
+            return review.review(video, p["script"], job, use_ai=db.kv_get("review_ai", True), warnings=warnings)
         except Exception as e:
             log.warning("review: %s", e)
+            return None
+
+    def _show_review(self, pid, res, kind, fixed=None):
+        if res is None:
             return
         rnd = (db.kv_get(f"review_round_{pid}", 0) or 0) + 1
         db.kv_set(f"review_round_{pid}", rnd)
         db.kv_set(f"review_{pid}", {"res": res, "kind": kind})
         text = review.format_review(pid, res, kind, rnd)
+        if fixed:
+            text = "🤖 Автопилот уже исправил:\n" + "\n".join(f"• {x}" for x in fixed[:6]) + "\n\n" + text
         btns = None
         if review.important(res):
             if rnd <= 3:
                 btns = kb([("🛠 Исправить по замечаниям", f"a|autofix|{pid}"), ("👌 Оставить", f"a|noop|0")])
-            else:   # не гоняться за идеалом: после 3 кругов — решает автор
-                text += "\n\nЭто уже 4-я проверка. Если ролик понятен — смело одобряй, остальное мелочи."
+            else:   # не гоняться за идеалом бесконечно — решает автор
+                text += "\n\nЭто уже 4-я проверка. Если ролик понятен — смело одобряй."
         self.ui.send(text, btns)
+
+    def check_video(self, pid, video, job_path, kind, warnings=None):
+        """Автопроверка готового видео: технические замеры + взгляд Claude на раскадровку."""
+        self._show_review(pid, self._review(pid, video, job_path, warnings), kind)
 
     def autofix(self, pid):
         saved = db.kv_get(f"review_{pid}")
@@ -453,6 +615,46 @@ class Service:
         db.kv_set("review_ai", on)
         self.ui.send("🔍 Проверка видео глазами Claude: " + ("включена" if on else
                      "выключена (остаются только технические проверки, бесплатно)"))
+
+    # ---------------- ОБЩИЙ ВИД (/вид) ----------------
+    def look_show(self):
+        mid = self.ui.send("🎨 Общий вид всех роликов:\n" + LOOK.describe() +
+                           "\n\nЧтобы изменить — ОТВЕТЬ на это сообщение своими словами, например: "
+                           "«субтитры крупнее», «Зерек в углу побольше», «переходы помедленнее», «меньше звёзд».\n"
+                           "/вид сброс — вернуть всё как было.")
+        db.kv_set("look_msg_id", mid)
+
+    def look_reset(self):
+        try:
+            os.remove(LOOK.file_path())
+        except OSError:
+            pass
+        self.ui.send("🎨 Общий вид — как по умолчанию. Действует со следующего превью/видео.")
+
+    def look_change(self, request):
+        cur = LOOK.load()
+        spec = "\n".join(f"- {k}: {d} (сейчас {cur[k]}, по умолчанию {dv}"
+                          + (f", от {lo} до {hi}" if lo is not None else "") + ")"
+                          for k, (dv, lo, hi, d) in LOOK.SPEC.items())
+        system = ("Ты настраиваешь общий вид роликов. Доступные настройки:\n" + spec +
+                  "\nОтветь ТОЛЬКО JSON: {\"changes\": {ключ: новое значение}, \"comment\": \"что сделал, по-русски, коротко\"}. "
+                  "Меняй только то, о чём просят; «крупнее/побольше» — примерно на 20–30%. "
+                  "Если просьбу нельзя выполнить этими настройками — changes пустой, а в comment объясни.")
+        try:
+            text = agent.call_claude([{"role": "user", "content": request}], system=system, max_tokens=600)
+            ans = json.loads(text[text.find("{"):text.rfind("}") + 1])
+        except Exception as e:
+            self.ui.send(f"⚠️ Не понял просьбу про вид: {e}")
+            return
+        ch = LOOK.clean(ans.get("changes") or {})
+        if not ch:
+            self.ui.send("🎨 Ничего не поменял. " + str(ans.get("comment", "")))
+            return
+        new = dict(cur, **ch)
+        LOOK.save({k: v for k, v in new.items() if v != LOOK.SPEC[k][0]})
+        diff = "\n".join(f"• {LOOK.SPEC[k][3]}: {cur[k]} → {v}" for k, v in ch.items())
+        self.ui.send(f"🎨 Готово:\n{diff}\n{ans.get('comment', '')}\nДействует со следующего превью/видео. "
+                     "/вид — все настройки, /вид сброс — вернуть как было.")
 
     def rebuild(self, pid):
         p = db.get(pid)
@@ -505,6 +707,11 @@ class Service:
         """Копия базы проектов в Telegram (раз в неделю): на случай поломки сервера."""
         try:
             import requests
+            if os.path.exists(LOOK.file_path()):
+                with open(LOOK.file_path(), "rb") as f:
+                    requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendDocument",
+                                  data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": "💾 Настройки вида (look.json)"},
+                                  files={"document": ("look.json", f)}, timeout=60)
             with open(C.DB_PATH, "rb") as f:
                 requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendDocument",
                               data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": "💾 Резервная копия базы бота (bot.db)"},

@@ -1,0 +1,201 @@
+{
+ "title": "Конструктор — пример",
+ "quality": "draft",
+ "music": "none",
+ "scenes": [
+  {
+   "template": "scene",
+   "sub": "Бұлт — ауада қалқып жүрген миллиондаған өте ұсақ су тамшылары, оларды көзбен көру қиын.",
+   "params": {
+    "zerek": "surprised",
+    "items": [
+     {
+      "id": "c",
+      "obj": "cloud",
+      "size": "huge",
+      "contains": "drop",
+      "label": "бұлт"
+     }
+    ],
+    "actions": [
+     {
+      "at": "тамшылары",
+      "do": "magnify",
+      "id": "c"
+     },
+     {
+      "at": "көзбен",
+      "do": "emotion",
+      "value": "aha"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Тамшылар үлкейіп, ауырлап, жерге жаңбыр болып жауады.",
+   "params": {
+    "backdrop": "ground",
+    "items": [
+     {
+      "id": "c",
+      "obj": "icon:cloud with rain",
+      "size": "big",
+      "pos": "top"
+     },
+     {
+      "id": "r",
+      "obj": "drop",
+      "count": 12,
+      "size": "tiny",
+      "motion": "fall",
+      "pos": "below:c",
+      "appear": "жаңбыр"
+     },
+     {
+      "id": "t",
+      "obj": "icon:tree",
+      "pos": "bottom-left",
+      "size": "normal"
+     },
+     {
+      "id": "a",
+      "arrow": [
+       "c",
+       "t"
+      ],
+      "label": "жаңбыр",
+      "appear": "жерге",
+      "curved": true
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Су нөл градуста мұзға айналады.",
+   "params": {
+    "items": [
+     {
+      "id": "w",
+      "obj": "drop",
+      "size": "big",
+      "pos": "left",
+      "label": "су"
+     },
+     {
+      "id": "th",
+      "obj": "icon:thermometer",
+      "pos": "right",
+      "size": "normal"
+     },
+     {
+      "id": "t",
+      "text": "0°C",
+      "style": "big",
+      "pos": "top"
+     }
+    ],
+    "actions": [
+     {
+      "at": "мұзға",
+      "do": "replace",
+      "id": "w",
+      "with": "ice"
+     },
+     {
+      "at": "мұзға",
+      "do": "label",
+      "id": "w",
+      "text": "мұз"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Күн сәулесі тамшыларға тиіп, жан-жаққа шашырайды.",
+   "params": {
+    "items": [
+     {
+      "id": "c",
+      "obj": "cloud",
+      "size": "big",
+      "contains": "drop",
+      "pos": "center"
+     },
+     {
+      "id": "r",
+      "ray": [
+       "sun",
+       "c"
+      ],
+      "mode": "scatter",
+      "appear": "тиіп"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Бір алма бөлінсе, көп кесек болады. Бірақ алма ағашқа қайтып жабыспайды!",
+   "params": {
+    "zerek": {
+     "emotion": "happy",
+     "pos": "left"
+    },
+    "items": [
+     {
+      "id": "a",
+      "obj": "icon:apple",
+      "size": "big",
+      "pos": "top-right"
+     }
+    ],
+    "actions": [
+     {
+      "at": "бөлінсе",
+      "do": "split",
+      "id": "a",
+      "count": 6
+     },
+     {
+      "at": "жабыспайды",
+      "do": "cross",
+      "id": "a"
+     },
+     {
+      "at": "Бірақ",
+      "do": "say",
+      "text": "Ойпырмай!"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Келесі сұрақта кездесеміз!",
+   "params": {
+    "zerek": {
+     "emotion": "laugh",
+     "pos": "center",
+     "size": "big"
+    },
+    "items": [
+     {
+      "id": "t",
+      "text": "Жазыл!",
+      "style": "title"
+     }
+    ],
+    "actions": [
+     {
+      "at": "50%",
+      "do": "pulse",
+      "id": "t"
+     }
+    ]
+   }
+  }
+ ]
+}

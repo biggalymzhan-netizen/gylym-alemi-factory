@@ -48,7 +48,10 @@ def tg_message(chat_id, text):
 
 
 # ---------- Звук ----------
-TEMPO = float(os.environ.get("VOICE_TEMPO", "1.06"))   # ускорение речи без изменения тембра
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from factory import look as _look  # noqa: E402
+_L = _look.load()
+TEMPO = float(os.environ.get("VOICE_TEMPO", _L["voice_tempo"]))   # ускорение речи без изменения тембра
 
 
 def voice_filter(tempo):
@@ -71,8 +74,9 @@ def clean_audio(src, dst, tempo=TEMPO):
                     "-ar", "44100", "-ac", "1", dst], check=True)
 
 
-def add_music(video, out, music, volume=0.22):
+def add_music(video, out, music, volume=None):
     """Тихая музыка под голосом; при речи музыка автоматически приглушается."""
+    volume = _L["music_volume"] if volume is None else volume
     d = duration(video)
     fc = (f"[0:a]asplit=2[v1][v2];"
           f"[1:a]volume={volume},afade=t=in:d=1,afade=t=out:st={max(0, d - 2):.2f}:d=2[m];"
@@ -86,7 +90,7 @@ def add_music(video, out, music, volume=0.22):
 def pick_music(job):
     import glob, random
     files = sorted(glob.glob("assets/music*.mp3") + glob.glob("assets/music/*.mp3"))
-    if job.get("music") == "none" or not files:
+    if job.get("music") == "none" or not files or _L["music_volume"] <= 0:
         return None
     if job.get("music"):
         for f in files:

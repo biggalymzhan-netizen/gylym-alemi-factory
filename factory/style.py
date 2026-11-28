@@ -2,6 +2,10 @@
 from manim import *
 import random
 import os
+from . import look as _look
+
+LOOK = _look.load()          # общие настройки вида (/вид в боте)
+MOTION = float(LOOK["motion"])
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
@@ -42,7 +46,8 @@ def glow(radius, color, layers=30, max_op=0.45, spread=1.6):
     return g
 
 
-def gradient_bg(top=BG_TOP, bot=BG_BOT, n=48):
+def gradient_bg(top=None, bot=None, n=48):
+    top, bot = top or LOOK["bg_top"], bot or LOOK["bg_bottom"]
     bands = VGroup()
     h = 16.4 / n
     for i in range(n):
@@ -52,7 +57,8 @@ def gradient_bg(top=BG_TOP, bot=BG_BOT, n=48):
     return bands
 
 
-def starfield(n=90, seed=1):
+def starfield(n=None, seed=1):
+    n = LOOK["stars"] if n is None else n
     rnd = random.Random(seed)
     stars = VGroup()
     for _ in range(n):
@@ -89,6 +95,7 @@ def label_text(s, size=46, color=WHITE, max_w=3.9):
 
 def bob(mob, amp=0.08, speed=1.6, phase=0.0):
     """Мягкое «дыхание» объекта — кадр никогда не стоит на месте."""
+    amp *= MOTION
     mob.bob_t = phase
     mob.bob_prev = 0.0
 
@@ -114,12 +121,16 @@ def wrap_words(words, max_chars=22):
     return lines
 
 
-def karaoke_subtitle(text, duration, y=-4.4, size=52):
+def karaoke_subtitle(text, duration, y=None, size=None):
     """Субтитры как в Shorts: короткими кусками по 1–2 строки,
     текущее слово подсвечивается жёлтым. Кусок сменяется в такт речи."""
+    y = LOOK["subtitle_y"] if y is None else y
+    size = LOOK["subtitle_size"] if size is None else size
+    hl = _look.COLORS.get(LOOK["subtitle_highlight"], SUN)
+    per_line = max(14, int(20 * 52 / size))          # крупнее шрифт — короче строка
     words = text.replace("\n", " ").split()
     # куски не длиннее 2 строк по ~20 символов
-    lines = wrap_words(words, 20)
+    lines = wrap_words(words, per_line)
     chunks = [lines[i:i + 2] for i in range(0, len(lines), 2)]
     lens = np.array([len(w) + 2 for w in words], dtype=float)
     starts = np.concatenate([[0], np.cumsum(lens)[:-1]]) / lens.sum() * duration * 0.95
@@ -159,7 +170,7 @@ def karaoke_subtitle(text, duration, y=-4.4, size=52):
             on = i == cur
             box.set_fill(opacity=0.75 if on else 0)
             for w, t0 in zip(wm, wst):
-                w.set_fill(SUN if (on and m.k_t >= t0) else WHITE, opacity=1 if on else 0)
+                w.set_fill(hl if (on and m.k_t >= t0) else WHITE, opacity=1 if on else 0)
     upd(grp, 0)
     grp.add_updater(upd)
     return grp
