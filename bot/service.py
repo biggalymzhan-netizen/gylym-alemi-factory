@@ -556,7 +556,8 @@ class Service:
         fixable = res is not None and any(i.get("fix") or i.get("problem") for i in review.important(res))
         if fixable and rnd < rounds and p and p["stage"] in ("review", "approved"):
             log_ = db.kv_get(f"auto_log_{pid}", []) or []
-            log_ += [f"круг {rnd + 1}: " + (i.get("problem") or "") for i in review.important(res)][:4]
+            log_ += [f"круг {rnd + 1}, " + (f"сцена {i['scene']}: " if i.get("scene") else "")
+                     + str(i.get("problem") or "") for i in review.short_list(res)][:4]
             db.kv_set(f"auto_log_{pid}", log_)
             self.ui.send(f"🤖 #{pid}: контролёр нашёл важное ({len(review.important(res))}) — исправляю сам, "
                          f"круг {rnd + 1} из {rounds}…")
@@ -618,7 +619,9 @@ class Service:
         db.kv_set(f"review_{pid}", {"res": res, "kind": kind})
         text = review.format_review(pid, res, kind, rnd)
         if fixed:
-            text = "🤖 Автопилот уже исправил:\n" + "\n".join(f"• {x}" for x in fixed[:6]) + "\n\n" + text
+            text = ("🤖 Автопилот нашёл и поправил анимацию (это было ДО исправления):\n"
+                    + "\n".join(f"• {x}" for x in fixed[:6])
+                    + "\nПревью выше — уже исправленное. Ниже — проверка исправленного:\n\n" + text)
         btns = None
         if review.important(res):
             if rnd <= 3:

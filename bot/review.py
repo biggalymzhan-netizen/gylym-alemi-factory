@@ -178,15 +178,13 @@ def ai_review(video, script, tech):
         {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
     ]
     msgs = [{"role": "user", "content": content}]
-    text = agent.call_claude(msgs, system=_review_system(), max_tokens=3000)
-    try:
-        return _parse_json(text)
-    except ValueError as e:
-        # вторая попытка: попросить тот же ответ, но корректным JSON (картинку заново не смотрит)
-        msgs += [{"role": "assistant", "content": text},
-                 {"role": "user", "content": f"Это невалидный JSON ({e}). Повтори тот же ответ строго валидным JSON, "
-                                             "цитаты внутри текста — только «ёлочками»."}]
-        return _parse_json(agent.call_claude(msgs, system=_review_system(), max_tokens=3000))
+    # ответ через инструмент answer (готовый JSON), при тексте — разбор и одна повторная просьба
+    res = agent.call_claude_json(msgs, system=_review_system(), max_tokens=3000)
+    if not isinstance(res, dict) or res.get("verdict") not in ("ok", "fix"):
+        raise ValueError("ответ не по форме")
+    res.setdefault("issues", [])
+    res["issues"] = [i for i in res["issues"] if isinstance(i, dict)]
+    return res
 
 
 def _parse_json(text):
@@ -212,7 +210,7 @@ def review(video, script, job=None, use_ai=True, warnings=None):
         try:
             res = ai_review(video, script, tech)
         except Exception as e:
-            res = {"verdict": "fix" if tech else "ok", "summary": f"(ИИ-проверка не сработала: {e})", "issues": []}
+            res = {"verdict": "fix" if tech else "ok", "summary": "", "issues": [], "ai_failed": str(e)[:150]}
     # технические замечания всегда показываем, даже если ИИ их не упомянул.
     # Длина ролика зависит от текста, а не от анимации, — это «мелочь» (автопилот её не исправит).
     have = {(i.get("scene"), i.get("problem")) for i in res.get("issues", [])}
@@ -236,8 +234,14 @@ def format_review(pid, res, kind, round_no=1):
     head = "👀 превью" if kind == "preview" else "🎬 видео"
     imp = important(res)
     minor = [i for i in res.get("issues", []) if i not in imp]
-    if not imp:
+    if not imp and res.get("ai_failed"):
+        # без взгляда ИИ галочку не ставим: проверены только техника (движение, белый экран, длина)
+        t = (f"🔍 Контролёр: {head} #{pid} — ⚠️ ИИ не смог посмотреть ролик ({res['ai_failed']}).\n"
+             "Технически всё в порядке (картинка движется, нет белых и пустых экранов). "
+             "Совпадает ли картинка со словами — посмотри сама.")
+    elif not imp:
         t = f"🔍 Контролёр: {head} #{pid} — ✅ можно одобрять. {res.get('summary', '')}".strip()
+    if not imp:
         if minor:
             t += "\nМелочи (по желанию):\n" + "\n".join(
                 f"• {('сцена ' + str(i['scene']) + ': ') if i.get('scene') else ''}{i.get('problem')}" for i in minor)
@@ -248,7 +252,25 @@ def format_review(pid, res, kind, round_no=1):
         lines.append(f"• {sc}{it.get('problem', '')}" + (f"\n   → {it['fix']}" if it.get("fix") else ""))
     if minor:
         lines.append(f"(+ мелочей: {len(minor)} — не обязательно)")
+    if res.get("ai_failed"):
+        lines.append(f"⚠️ ИИ не смог посмотреть ролик ({res['ai_failed']}) — выше только технические замечания.")
     return "\n".join(lines)
+
+
+def short_list(res):
+    """Важные замечания без дублей: «завод не понял» по сцене убираем, если по ней уже есть замечание ИИ."""
+    imp = important(res)
+    ai_scenes = {i.get("scene") for i in imp if not str(i.get("problem", "")).startswith("завод не понял")}
+    out, seen = [], set()
+    for i in imp:
+        pr = str(i.get("problem", "")).strip()
+        if pr.startswith("завод не понял") and i.get("scene") in ai_scenes:
+            continue
+        key = (i.get("scene"), pr)
+        if pr and key not in seen:
+            seen.add(key)
+            out.append(i)
+    return out
 
 
 def fix_request(res):
