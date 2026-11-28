@@ -41,6 +41,8 @@ class Service:
     def __init__(self, ui):
         self.ui = ui
         self.renders = queue.Queue()
+        self.queued = set()          # (pid, kind) уже в очереди — второй раз не ставим
+        self.active = None           # что собирается прямо сейчас
         self.lock = threading.RLock()
         db.init()
         threading.Thread(target=self._render_worker, daemon=True).start()
@@ -412,13 +414,18 @@ class Service:
 
     def _render_worker(self):
         while True:
-            pid, kind = self.renders.get()
+            item = self.renders.get()
+            pid, kind = item[0], item[1]
+            auto_round = item[2] if len(item) > 2 else 0
+            self.queued.discard((pid, kind))
+            self.active = (pid, kind)
             try:
-                self.render(pid, kind)
+                self.render(pid, kind, auto_round)
             except Exception:
                 log.error(traceback.format_exc())
                 self.ui.send(f"❌ #{pid}: сборка упала, подробности в журнале сервера.")
             finally:
+                self.active = None
                 self.renders.task_done()
 
     def autopilot_rounds(self):
@@ -435,10 +442,15 @@ class Service:
         p = db.get(pid)
         if not p or p["stage"] not in ("review", "approved", "voiced", "ready"):
             return
-        db.kv_set(f"auto_{pid}", auto_round)
+        busy = (pid, "preview") in self.queued or (auto_round == 0 and self.active == (pid, "preview"))
+        if busy:
+            if not quiet:
+                self.ui.send(f"⏳ Превью #{pid} уже собирается — пришлю, как будет готово.")
+            return
         if auto_round == 0:
             db.kv_set(f"auto_log_{pid}", [])
-        self.renders.put((pid, "preview"))
+        self.queued.add((pid, "preview"))
+        self.renders.put((pid, "preview", auto_round))
         if quiet:
             return
         wait = self.renders.qsize() - 1
@@ -448,7 +460,7 @@ class Service:
                      + (f"\n🤖 Автопилот: контролёр проверит и при важных замечаниях исправит сам (до {rounds} кругов) "
                         "— пришлю уже готовое." if rounds else ""))
 
-    def render(self, pid, kind="final"):
+    def render(self, pid, kind="final", auto_round=0):
         p = db.get(pid)
         preview = kind == "preview"
         if not p:
@@ -473,7 +485,7 @@ class Service:
         warnings = self._factory_warnings(os.path.join(work, "b", "warnings.json"))
         job_done = os.path.join(work, "b", "job.json")
         if ok and preview:
-            self.after_preview(pid, out, job_done, warnings)
+            self.after_preview(pid, out, job_done, warnings, auto_round)
             shutil.rmtree(work, ignore_errors=True)
         elif ok:
             db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
@@ -518,10 +530,9 @@ class Service:
             log.warning("sendVideo: %s", e)
         return None
 
-    def after_preview(self, pid, video, job_path, warnings):
+    def after_preview(self, pid, video, job_path, warnings, rnd=0):
         """Превью собрано: контролёр смотрит; автопилот исправляет важное сам; автору — готовый результат."""
         p = db.get(pid)
-        rnd = int(db.kv_get(f"auto_{pid}", 0) or 0)
         rounds = self.autopilot_rounds()
         res = self._review(pid, video, job_path, warnings)
         fixable = res is not None and any(i.get("fix") or i.get("problem") for i in review.important(res))
