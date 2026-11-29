@@ -416,7 +416,7 @@ async def t3_handlers(t, E):
     # ---- запись голоса ----
     await c("голосовое вне записи", M.on_voice, E.upd("message", E.msg(voice={
         "file_id": "voice1", "file_unique_id": "v0", "duration": 3})), "не жду озвучку")
-    await cmd("/запись", "🎙 Сессия записи")
+    await cmd("/запись", "🎙 Записываем")
     for i in range(3):
         await c(f"голосовое {i + 1}", M.on_voice, E.upd("message", E.msg(voice={
             "file_id": "voice1", "file_unique_id": f"v{i}", "duration": 3})), "принята")
@@ -425,7 +425,7 @@ async def t3_handlers(t, E):
     await c("аудиофайл как дубль", M.on_audio, E.upd("message", E.msg(audio={
         "file_id": "voice1", "file_unique_id": "a1", "duration": 3, "file_name": "take.ogg",
         "mime_type": "audio/ogg"})), "принята")
-    await btn(f"a|approve|{E.mk('review')}", "добавлен в текущую запись")
+    await btn(f"a|approve|{E.mk('review')}", "когда закончим с текущим роликом")
     await cmd("/rec", "🎙")
     await cmd("/озвучка", "🎙")
     await cmd("/стоп", "⏸")
@@ -439,8 +439,12 @@ async def t3_handlers(t, E):
         (f"a|approve|{p_review}", "одобрен"), (f"a|regen|{E.mk('review')}", "✏️ Переписываю"),
         (f"a|cancel|{E.mk('review')}", "отменён"), (f"a|later|{p_appr}", "⏳ Хорошо"), ("a|noop|0", "⏳ Хорошо"),
         (f"a|preview|{p_appr}", "👀 Собираю превью"), (f"a|preview|{p_appr}", "уже собирается"),
-        (f"a|rec|{p_appr}", "🎙 Сессия записи"), (f"a|meta|{p_ready}", "📺"),
-        (f"a|rebuild|{p_ready2}", "снова на сборке"), (f"a|shots|{p_appr}", "реальные кадры к сценам"),
+        (f"a|rec|{p_appr}", "🎙 Записываем"), (f"a|meta|{p_ready}", "📺"),
+        (f"a|rebuild|{p_ready2}", "снова на сборке"),
+        (f"a|recnext|{p_ready}", "Сначала закончим"),          # финал p_ready2 в очереди — сначала доводим его
+        (f"a|recforce|{p_appr}", "придёт посреди записи"), (f"a|keep|{p_ready}", "оставляю как есть"),
+        (f"a|keep|{p_appr}", "оставляю как есть"), ("a|keep|0", "оставляю как есть"),
+        (f"a|rec|{p_ready}", "уже озвучен"), (f"a|shots|{p_appr}", "реальные кадры к сценам"),
         (f"a|shotsapply|{p_review}", "Кадров пока нет"), (f"a|pubpack|{p_ready}", "→ YouTube"),
         (f"a|pubpack|{p_appr}", "Публиковать можно готовый"), (f"a|days|{p_ready}", "выбери день"),
         (f"a|pubday|{p_ready}|{(datetime.date.today() + datetime.timedelta(days=5)).strftime('%Y%m%d')}",
@@ -893,3 +897,168 @@ def t10_secrets(t, E):
             leak = [s for s in secrets if s in body]
             t.need(not leak, f"ключ в журнале {name}")
     t.note(f"{len(samples)} видов ключей, чат, bot.log, errors.jsonl")
+
+
+# ================= 11. запись по одному ролику =================
+async def t11_one_by_one(t, E):
+    """29.11: два одобренных ролика, первый озвучен — бот сразу стал просить фразы второго; посреди записи
+    пришло видео первого с замечаниями, Гала стала править первый, и запись второго оборвалась.
+    Теперь: фразы ОДНОГО ролика → сборка → видео и проверка → правки → «🎙 Следующий ролик»."""
+    import bot.service as S
+    M, svc, db, net = E.M, E.svc, E.db, E.net
+    E.drain_renders()
+    db.kv_set("session", None)
+    db.kv_set("rec_last", None)
+    for p in db.list_stage("approved", "voiced", "rendering"):          # ролики прошлых тестов не мешают
+        db.update(p["id"], stage="cancelled")
+    net.add_file("voice1", os.path.join(fake.MEDIA, "voice.oga"))
+    a, b, c = E.mk("approved", topic="Первый"), E.mk("approved", topic="Второй"), E.mk("approved", topic="Третий")
+    n = len(db.get(a)["script"]["scenes"])
+    takes = itertools.count()
+
+    async def say(label, expect=None):
+        return await E.call(t, label, M.on_voice, E.upd("message", E.msg(voice={
+            "file_id": "voice1", "file_unique_id": f"t11-{next(takes)}", "duration": 3})), expect)
+
+    async def cmd(text, expect=None, reply=None):
+        return await E.call(t, text, M.on_text, E.text(text, reply), expect)
+
+    async def btn(data, expect=None):
+        return await E.call(t, f"кнопка {data}", M.on_button, E.button(data), expect)
+
+    def asked(sent, pid):
+        return [x["text"] for x in sent if x["text"].startswith(f"🎙 #{pid} «")]
+
+    def buttons(sent):
+        return [x2["callback_data"] for x in sent for row in (x["body"].get("reply_markup") or {}).get(
+            "inline_keyboard", []) for x2 in row]
+
+    def finals(pid):
+        return [it for it in list(svc.renders.queue) if it[0] == pid and it[1] == "final"]
+
+    def build(pid, during=None):
+        """Сборка финала как в боте (render → проверка), только завод и взгляд Claude — заглушки."""
+        def run(args, cwd=None, env=None, **kw):
+            if during:
+                during()                                  # что Гала нажала, пока видео собиралось
+            shutil.copy(os.path.join(fake.MEDIA, "clip.mp4"), env["VIDEO_OUT"])
+            return subprocess.CompletedProcess(args, 0, f"TG_MSG_ID={next(net.ids)}\n", "")
+        real_run = S.subprocess.run
+        S.subprocess.run, svc._review = run, (lambda *x, **k: copy.deepcopy(fake.ANSWERS["review"]))
+        k = len(net.tg)
+        try:
+            E.drain_renders()
+            svc.render(pid, "final")
+        except Exception:
+            t.bad(f"сборка #{pid}: {exc_line()}")
+        finally:
+            S.subprocess.run = real_run
+            svc.__dict__.pop("_review", None)
+        return net.sent(k)
+
+    # 1) /запись — фразы только первого; после его последней фразы второй сам НЕ начинается
+    sent = await cmd("/запись", f"🎙 Записываем #{a}")
+    t.need(asked(sent, a) and not asked(sent, b), "/запись: просит фразы не того ролика")
+    got = []
+    for i in range(n):
+        got += await say(f"фраза {i + 1} первого", "принята")
+    t.need(len(asked(got, a)) == n - 1, f"первый ролик: бот попросил {len(asked(got, a))} фраз из {n - 1}")
+    t.need(not asked(got, b) and not asked(got, c), "после последней фразы первого бот сразу начал следующий ролик")
+    t.need(any("собираю видео" in x["text"] and "Следующий ролик" in x["text"] for x in got),
+           "после последней фразы нет «собираю видео… следующий ролик — после»")
+    t.need(db.get(a)["stage"] == "voiced" and db.kv_get("session") is None and len(finals(a)) == 1,
+           "первый ролик не ушёл на сборку или запись не остановилась")
+    # 2) пока собирается: голос никуда не пишется; /запись и «🎙» второго — сначала доводим первый
+    before = db.get(b)["voices"]
+    await say("голосовое во время сборки", "собирается видео")
+    t.need(db.get(b)["voices"] == before, "голосовое во время сборки записалось во второй ролик")
+    sent = await cmd("/запись", "Сначала закончим")
+    t.need(not asked(sent, b) and f"a|recforce|{b}" in buttons(sent), "/запись во время сборки: начал второй "
+           "или нет кнопки «Всё равно записать»")
+    await btn(f"a|rec|{b}", "Сначала закончим")
+    # 3) видео первого готово → проверка с «🛠 Исправить», «👌 Оставить» и «🎙 Следующий ролик»
+    sent = build(a)
+    t.need(db.get(a)["stage"] == "ready", f"после сборки первый на этапе {db.get(a)['stage']}")
+    rv = next((x for x in sent if x["text"].startswith("🔍 Контролёр")), None)
+    if t.need(rv, "после видео нет проверки контролёра"):
+        bs = buttons([rv])
+        t.need({f"a|autofix|{a}", f"a|keep|{a}", f"a|recnext|{a}"} <= set(bs),
+               f"под проверкой видео не те кнопки: {bs}")
+    t.need(not asked(sent, b), "вместе с видео бот начал запись второго")
+    # 4) правка первого ответом на видео: голос прежний → пересборка; второй не начинается
+    sent = await cmd("облако крупнее", "голос прежний", reply=db.get(a)["video_msg_id"])
+    t.need(not asked(sent, b) and db.get(a)["stage"] == "voiced" and len(finals(a)) == 1,
+           "правка готового видео: пересборка не поставлена (или поставлена дважды)")
+    await btn(f"a|recnext|{a}", "Сначала закончим")              # старая кнопка, пока первый пересобирается
+    await btn(f"a|rebuild|{a}", "снова на сборке")
+    t.need(len(finals(a)) == 1, "«🔁 Собрать ещё раз» поставил вторую сборку того же ролика")
+    sent = build(a)
+    t.need(f"a|recnext|{a}" in buttons(sent), "после пересборки нет «🎙 Следующий ролик»")
+    # 5) «👌 Оставить» → «🎙 Следующий ролик» → второй ролик
+    sent = await btn(f"a|keep|{a}", "оставляю как есть")
+    t.need(f"a|recnext|{a}" in buttons(sent), "«👌 Оставить» не предложил следующий ролик")
+    await btn(f"a|rec|{a}", "уже озвучен")                       # старая «🎙 Записать сейчас» под первым
+    sent = await btn(f"a|recnext|{a}", f"🎙 Записываем #{b}")
+    t.need(asked(sent, b) and "фраза 1/" in asked(sent, b)[-1], "«🎙 Следующий ролик»: нет первой фразы второго")
+    # 6) пауза посреди второго → /запись продолжает его же, а не третий
+    await say("фраза 1 второго", "принята")
+    await say("фраза 2 второго", "принята")
+    await cmd("/стоп", "⏸")
+    sent = await cmd("/запись", f"#{b}")
+    t.need(asked(sent, b) and "фраза 3/" in asked(sent, b)[-1] and not asked(sent, c),
+           "после паузы /запись не продолжил второй ролик с фразы 3")
+    got = []
+    for i in range(2, n):
+        got += await say(f"фраза {i + 1} второго", "принята")
+    t.need(db.get(b)["stage"] == "voiced" and not asked(got, c), "второй не ушёл на сборку или начался третий")
+    t.need(any("ждут записи: 1" in x["text"] for x in got), "не сказано, сколько роликов ждут записи")
+    # 7) «🔁 Перезаписать» во время сборки: устаревшее видео не становится готовым, новое — одна сборка
+    sent = build(b, during=lambda: svc.redo(b, 0))
+    texts = [x["text"] for x in sent]
+    t.need(any("старым дублем" in x for x in texts), "«🔁» во время сборки: нет предупреждения про старый дубль")
+    t.need(db.get(b)["stage"] == "approved" and not any(x.startswith("🔍 Контролёр") for x in texts),
+           f"устаревшее видео стало готовым ({db.get(b)['stage']}) или его проверял контролёр")
+    t.need(asked(sent, b) and "фраза 1/" in asked(sent, b)[-1], "после «🔁» бот не попросил фразу 1 заново")
+    await say("фраза 1 второго заново", "собираю видео")
+    t.need(db.get(b)["stage"] == "voiced" and len(finals(b)) == 1, "после перезаписи: не одна сборка второго")
+    svc._queue_final(b)
+    t.need(len(finals(b)) == 1, "тот же финал встал в очередь дважды")
+    # 8) сборка упала с исключением → ролик не «на сборке» навсегда: «🔁 Собрать ещё раз»
+    E.drain_renders()
+    db.update(b, stage="rendering")
+    k_tg, k_log = len(net.tg), len(E.catch.records)
+
+    def boom(pid, kind="final", auto_round=0):
+        if pid == -1:
+            raise SystemExit                              # выход из фонового цикла после проверки
+        raise RuntimeError("тестовый сбой сборки")
+    svc.render = boom
+    try:
+        th = threading.Thread(target=svc._render_worker, daemon=True)
+        th.start()
+        svc.renders.put((b, "final"))
+        svc.renders.put((-1, "final"))
+        th.join(10)
+    finally:
+        svc.__dict__.pop("render", None)
+    E.catch.records[k_log:] = []                            # log.error о сбое — ожидаемый
+    fail = next((x for x in net.sent(k_tg) if "сборка упала" in x["text"]), None)
+    t.need(fail and f"a|rebuild|{b}" in buttons([fail]) and db.get(b)["stage"] == "voiced",
+           "упавшая сборка: ролик остался «на сборке» без кнопки «🔁 Собрать ещё раз»")
+    # 9) перезапуск бота (обновление): прежняя запись сама не продолжается — /запись покажет, что дальше
+    db.kv_set("session", {"queue": [c], "pid": c, "idx": 0})
+    real_start = threading.Thread.start
+    threading.Thread.start = lambda self_: None               # новый сервис — без своих потоков
+    try:
+        S.Service(svc.ui)
+    except Exception:
+        t.bad("перезапуск сервиса: " + exc_line())
+    finally:
+        threading.Thread.start = real_start
+    t.need(db.kv_get("session") is None, "после перезапуска бота осталась прежняя запись")
+    await say("голосовое после перезапуска", "не жду озвучку")
+    # конец: третий ролик ждёт записи; всё прибрано
+    E.drain_renders()
+    db.kv_set("session", None)
+    t.need(db.get(c)["stage"] == "approved" and not db.get(c)["voices"], "третий ролик тронут раньше времени")
+    t.note(f"2 ролика по {n} фраз: сборка, проверка, правка, «👌», «🎙 Следующий», пауза, «🔁» во время сборки, сбой")

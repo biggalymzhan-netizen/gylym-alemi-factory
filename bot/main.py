@@ -33,7 +33,7 @@ HELP = """🐆 Ғылым әлемі — команды
 Ролики:
 /shorts Тема — один сценарий по теме
 /пакет 7 — сценарии пачкой из идей трекера
-/запись — записать голос для всех одобренных
+/запись — записать голос: по одному ролику (фразы → видео → правки → «🎙 Следующий ролик»)
 /стоп — пауза записи
 /очередь — что в работе и готовые заготовки
 
@@ -564,6 +564,16 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.preview, pid)
     elif act == "rec":
         await run(lambda: _locked(svc.start_recording, pid))
+    elif act == "recnext":                     # «🎙 Следующий ролик» под проверкой готового видео
+        await run(lambda: _locked(svc.start_recording))
+    elif act == "recforce":                    # записать, хотя видео другого ролика ещё собирается
+        await run(lambda: _locked(svc.start_recording, pid, True))
+    elif act == "keep":                        # «👌 Оставить» под проверкой
+        try:
+            await q.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await run(svc.keep, pid)
     elif act == "redo":
         await run(lambda: _locked(svc.redo, pid, int(p[3])))
     elif act == "redolist":
@@ -614,7 +624,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 MENU = [("help", "Все команды"), ("shorts", "Сценарий по теме: /shorts Тема"), ("media", "Медиатека: фото и видео"),
         ("schedule", "Расписание публикаций"), ("music", "Музыка роликов"), ("memo", "Как снимать для канала"),
         ("youtube", "Заявка на автопубликацию"), ("plan", "Контент-план: /plan 30"),
-        ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос для одобренных"), ("stop", "Пауза записи"),
+        ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос (по одному ролику)"), ("stop", "Пауза записи"),
         ("queue", "Что в работе и готовое"), ("list", "Идеи в очереди"), ("review", "Вкл/выкл проверку Claude"),
         ("missing", "Чего не хватало заводу"), ("look", "Общий вид роликов"), ("rules", "Правила для всех роликов"), ("autopilot", "Автопилот качества"), ("version", "Версия бота"), ("update", "Обновить с GitHub"),
         ("rollback", "Откатить обновление"), ("backup", "Резервная копия базы"),

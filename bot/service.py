@@ -55,6 +55,9 @@ class Service:
         for p in db.list_stage("voiced", "rendering"):
             db.update(p["id"], stage="voiced")
             self.renders.put((p["id"], "final"))
+        # запись после перезапуска сама не продолжается: просьба фразы осталась выше «🟢 Бот запущен».
+        # /запись покажет, какую фразу записывать (и не начнёт другой ролик, пока собирается видео)
+        db.kv_set("session", None)
 
     # ---------------- СЦЕНАРИИ ----------------
     def new_project(self, topic, row=None, quiet=False):
@@ -128,12 +131,12 @@ class Service:
             if had_voice and not all(new_voices):
                 changed = ", ".join(str(i + 1) for i, x in enumerate(new_voices) if not x)
                 sheets.set_status(p["row"], "Озвучка")
-                self.ui.send(f"🎙 В #{pid} изменился текст фраз {changed} — перезапиши только их: /запись. "
-                             "Остальной голос сохранён.")
+                self.ui.send(f"🎙 В #{pid} изменился текст фраз {changed} — перезапиши только их (кнопка ниже "
+                             "или /запись). Остальной голос сохранён.", kb([("🎙 Перезаписать их", f"a|rec|{pid}")]))
         else:   # озвучен полностью, голос подходит — сразу пересобрать
             mid = self.ui.send(agent.format_script(script, pid))
             db.update(pid, stage="voiced", script=script, messages=msgs, review_msg_id=mid, voices=new_voices)
-            self.renders.put((pid, "final"))
+            self._queue_final(pid)
             self.ui.send(f"🏭 #{pid}: голос прежний — пересобираю видео с новой анимацией (5–10 минут).")
             return
         if visual:
@@ -155,7 +158,8 @@ class Service:
         for row, topic, _, _ in rows:
             if self.new_project(topic, row, quiet=True):
                 done += 1
-        self.ui.send(f"📦 Готово сценариев: {done}. Одобри нужные, потом /запись — запишем всё подряд.")
+        self.ui.send(f"📦 Готово сценариев: {done}. Одобри нужные, потом /запись — запишем по одному: "
+                     "фразы → видео → правки → следующий ролик.")
 
     def plan(self, n=30):
         self.ui.send(f"🗓 Составляю контент-план на {n} тем…")
@@ -182,8 +186,7 @@ class Service:
         sheets.set_status(p["row"], "Озвучка")
         self._remember_good(p)
         if self.session():
-            self.ui.send(f"👍 #{pid} одобрен и добавлен в текущую запись.")
-            self._session_add(pid)
+            self.ui.send(f"👍 #{pid} одобрен. Запишем его, когда закончим с текущим роликом.")
         else:
             self.ui.send(f"👍 #{pid} одобрен.", approved_buttons(pid))
 
@@ -237,7 +240,7 @@ class Service:
         n = len(db.list_stage("approved"))
         who = f"#{pid}" if pid else "Сценарий"
         self.ui.send(f"⏳ Хорошо, {who} ждёт озвучки. Одобрено и ждёт записи: {n}.\n"
-                     "Когда будешь готова — /запись, и я дам фразы всех одобренных сценариев по очереди.")
+                     "Когда будешь готова — /запись. Записываем по одному ролику: фразы → видео → правки → следующий.")
 
     def cancel(self, pid):
         p = db.get(pid)
@@ -245,13 +248,19 @@ class Service:
             db.update(pid, stage="cancelled")
             sheets.set_status(p["row"], "Идея")
             s = self.session()
-            if s and pid in s["queue"]:
+            if s and s.get("pid") == pid:          # записывали как раз его — запись закончилась вместе с ним
+                db.kv_set("session", None)
+            elif s and pid in (s.get("queue") or []):
                 s["queue"].remove(pid)
                 db.kv_set("session", s)
             self.ui.send(f"❌ #{pid} отменён, тема вернулась в идеи.")
 
     # ---------------- ЗАПИСЬ ГОЛОСА ----------------
+    # По ОДНОМУ ролику: все фразы ролика → сборка → видео и проверка → правки → «🎙 Следующий ролик».
+    # К следующему ролику запись сама не переходит: раньше готовое видео первого с замечаниями приходило
+    # посреди записи второго, и правки первого обрывали запись второго (29.11).
     def session(self):
+        """Текущая запись: {"queue": [ролик], "pid": ролик, "idx": какую фразу ждём} или None."""
         return db.kv_get("session")
 
     def _missing(self, p):
@@ -261,61 +270,133 @@ class Service:
                 return i
         return None
 
-    def start_recording(self, first_pid=None):
-        pids = [p["id"] for p in db.list_stage("approved")]
-        if first_pid and first_pid in pids:
-            pids.remove(first_pid)
-            pids.insert(0, first_pid)
-        if not pids:
+    def to_record(self, first_pid=None):
+        """Одобренные ролики в порядке записи: выбранный кнопкой → который записывали последним →
+        уже начатые (часть фраз есть) → по номеру."""
+        last = db.kv_get("rec_last")
+        return sorted(db.list_stage("approved"),
+                      key=lambda p: (p["id"] != first_pid, p["id"] != last, not any(p["voices"] or []), p["id"]))
+
+    def building(self, exclude=None):
+        """Ролик, чей финал стоит в очереди сборки или собирается прямо сейчас (кроме exclude), или None."""
+        with self.renders.mutex:
+            pids = [it[0] for it in self.renders.queue if it[1] == "final"]
+        act = self.active
+        if act and act[1] == "final":
+            pids.insert(0, act[0])
+        for pid in pids:
+            p = db.get(pid) if pid != exclude else None
+            if p and p["stage"] in ("voiced", "rendering"):
+                return p
+        return None
+
+    def _queue_final(self, pid):
+        """Финал — в очередь сборки, если его там ещё нет (иначе после «🔁» ролик собирался бы дважды)."""
+        with self.renders.mutex:
+            if any(it[0] == pid and it[1] == "final" for it in self.renders.queue):
+                return
+        self.renders.put((pid, "final"))
+
+    def next_row(self, pid=None):
+        """Кнопка «🎙 Следующий ролик», если ещё есть одобренные ролики для записи (кроме pid)."""
+        n = sum(1 for p in db.list_stage("approved") if p["id"] != pid)
+        return [(f"🎙 Следующий ролик (ждут записи: {n})", f"a|recnext|{pid or 0}")] if n else None
+
+    def start_recording(self, first_pid=None, force=False):
+        """/запись, «🎙 Записать сейчас», «🎙 Следующий ролик» — фразы ОДНОГО ролика.
+        Пока собирается видео другого ролика — сначала доводим его (force — записать всё равно)."""
+        todo = self.to_record(first_pid)
+        fp = db.get(first_pid) if first_pid else None
+        if fp and fp["stage"] != "approved":       # старая кнопка «🎙» под роликом, который уже не ждёт записи
+            nxt = self.next_row(first_pid)
+            why = {"review": "ещё не одобрен", "cancelled": "отменён"}.get(fp["stage"], "уже озвучен")
+            self.ui.send(f"ℹ️ #{first_pid} {why}." + (" Записать следующий ролик?" if nxt else ""),
+                         kb(nxt) if nxt else None)
+            return
+        if not todo:
             self.ui.send("Нет одобренных сценариев для записи. /пакет 7 или /shorts Тема")
             return
-        db.kv_set("session", {"queue": pids, "pid": None, "idx": None})
-        total = sum(len(db.get(x)["script"]["scenes"]) for x in pids)
-        self.ui.send(f"🎙 Сессия записи: роликов {len(pids)}, фраз {total}.\n"
+        p = todo[0]
+        b = self.building(exclude=p["id"])
+        if b and not force:
+            self.ui.send(f"⏳ Сейчас собирается видео #{b['id']} «{b['script']['title']}». Сначала закончим с ним: "
+                         "пришлю видео и проверку, под ней будет «🎙 Следующий ролик».\n"
+                         "Так видео и замечания не придут посреди записи.",
+                         kb([(f"🎙 Всё равно записать #{p['id']} сейчас", f"a|recforce|{p['id']}")]))
+            return
+        db.kv_set("session", {"queue": [p["id"]], "pid": None, "idx": None})
+        n = len(p["script"]["scenes"])
+        have = sum(1 for v in (p["voices"] or []) if v)
+        rest = len(todo) - 1
+        self.ui.send(f"🎙 Записываем #{p['id']} «{p['script']['title']}»: фраз {n}"
+                     + (f", записано {have}" if have else "") + ".\n"
                      "Отвечай голосовым на каждую фразу. Неудачный дубль — кнопка «🔁» под ним.\n"
-                     "Пауза — /стоп (продолжить потом: /запись).")
+                     "После последней фразы соберу видео. Следующий ролик — когда закончим с этим"
+                     + (f" (ждут записи ещё {rest})" if rest else "") + ". Пауза — /стоп."
+                     + (f"\n⚠️ Видео #{b['id']} придёт посреди записи — правь его после." if b else ""))
         self._next()
-
-    def _session_add(self, pid):
-        s = self.session()
-        if s and pid not in s["queue"]:
-            s["queue"].append(pid)
-            db.kv_set("session", s)
 
     def stop_recording(self):
         db.kv_set("session", None)
         self.ui.send("⏸ Запись на паузе. Продолжить: /запись")
 
     def _next(self):
-        """Найти следующую неозвученную фразу и попросить её."""
+        """Попросить следующую неозвученную фразу текущего ролика. К другому ролику запись сама не переходит."""
         s = self.session()
         if not s:
             return
-        while s["queue"]:
-            p = db.get(s["queue"][0])
-            if not p or p["stage"] != "approved":
-                s["queue"].pop(0)
-                continue
-            i = self._missing(p)
-            if i is None:
-                s["queue"].pop(0)
-                continue
-            s["pid"], s["idx"] = p["id"], i
-            db.kv_set("session", s)
-            sc = p["script"]["scenes"]
-            self.ui.send(f"🎙 #{p['id']} «{p['script']['title']}» — фраза {i + 1}/{len(sc)}:\n\n«{sc[i]['voice']}»")
+        q = s.get("queue") or ([s["pid"]] if s.get("pid") else [])
+        p = db.get(q[0]) if q else None
+        if not p or p["stage"] != "approved":
+            db.kv_set("session", None)
             return
+        i = self._missing(p)
+        if i is None:                        # всё уже записано — сразу на сборку
+            self._voiced(p)
+            return
+        db.kv_set("session", {"queue": [p["id"]], "pid": p["id"], "idx": i})
+        db.kv_set("rec_last", p["id"])
+        sc = p["script"]["scenes"]
+        self.ui.send(f"🎙 #{p['id']} «{p['script']['title']}» — фраза {i + 1}/{len(sc)}:\n\n«{sc[i]['voice']}»")
+
+    def _voiced(self, p):
+        """Все фразы ролика записаны: на сборку. Запись на этом останавливается — сначала доводим этот ролик."""
+        pid = p["id"]
+        db.update(pid, stage="voiced")
+        sheets.set_status(p["row"], "Монтаж")
         db.kv_set("session", None)
-        self.ui.send("🎉 Все одобренные ролики озвучены! Завод собирает видео — они придут сюда по готовности.\n"
-                     "Посмотреть заготовки: /очередь")
+        self._queue_final(pid)
+        n = sum(1 for x in db.list_stage("approved") if x["id"] != pid)
+        self.ui.send(f"🏭 #{pid} озвучен полностью — собираю видео (5–10 минут). Пришлю его с проверкой "
+                     "контролёра — поправим, если нужно.\n"
+                     + (f"Следующий ролик запишем после: кнопка «🎙 Следующий ролик» будет под проверкой "
+                        f"(ждут записи: {n})." if n else "Больше одобренных роликов для записи нет."))
+
+    def _not_waiting(self):
+        """Голосовое, когда фразу не просили: сказать, что сейчас происходит и что дальше."""
+        b = self.building()
+        if b:
+            self.ui.send(f"⏳ Сейчас я не жду озвучку: собирается видео #{b['id']} «{b['script']['title']}» — "
+                         "этот голос никуда не записала.\nСначала закончим с ним: пришлю видео и проверку, "
+                         "под ней будет «🎙 Следующий ролик».")
+            return
+        todo = self.to_record()
+        if todo:
+            self.ui.send("Сейчас я не жду озвучку — этот голос никуда не записала.",
+                         kb([(f"🎙 Записать #{todo[0]['id']} «{todo[0]['script']['title'][:30]}»",
+                              f"a|rec|{todo[0]['id']}")]))
+        else:
+            self.ui.send("Сейчас я не жду озвучку. Одобренных роликов для записи нет: /пакет 7 или /shorts Тема")
 
     def on_voice(self, file_id, duration):
         s = self.session()
-        if not s or s.get("pid") is None:
-            self.ui.send("Сейчас я не жду озвучку. Начать запись: /запись")
+        p = db.get(s["pid"]) if s and s.get("pid") is not None else None
+        if not p or p["stage"] in ("cancelled", "published"):
+            if s:
+                db.kv_set("session", None)
+            self._not_waiting()
             return
-        pid, idx = s["pid"], s["idx"]
-        p = db.get(pid)
+        pid, idx = p["id"], s["idx"]
         if duration < 1:
             self.ui.send("⚠️ Слишком коротко, запиши ещё раз.")
             return
@@ -335,11 +416,9 @@ class Service:
         self.ui.send(f"✅ #{pid} фраза {idx + 1} принята{note}", kb([(f"🔁 Перезаписать", f"a|redo|{pid}|{idx}")]))
         p = db.get(pid)
         if self._missing(p) is None:
-            db.update(pid, stage="voiced")
-            sheets.set_status(p["row"], "Монтаж")
-            self.renders.put((pid, "final"))
-            self.ui.send(f"🏭 #{pid} озвучен полностью — отправил на сборку.")
-        self._next()
+            self._voiced(p)                  # ролик озвучен — на сборку; следующий ролик сам не начинается
+        else:
+            self._next()
 
     def _take_level(self, file_id):
         """Скачать дубль и проверить громкость: тихо / перегруз. Ошибки сети — молча пропускаем."""
@@ -364,12 +443,11 @@ class Service:
         voices = list(p["voices"] or [])
         if idx < len(voices):
             voices[idx] = None
+        if p["stage"] == "rendering":
+            self.ui.send(f"ℹ️ Видео #{pid} уже собирается со старым дублем — его не смотри: "
+                         "после перезаписи соберу заново.")
         db.update(pid, voices=voices, stage="approved")
-        s = self.session() or {"queue": [], "pid": None, "idx": None}
-        if pid in s["queue"]:
-            s["queue"].remove(pid)
-        s["queue"].insert(0, pid)
-        db.kv_set("session", s)
+        db.kv_set("session", {"queue": [pid], "pid": None, "idx": None})     # пишем этот ролик (по одному)
         self._next()
 
     def redo_list(self, pid):
@@ -443,7 +521,11 @@ class Service:
                 log.error("сборка #%s (%s) упала:\n%s", pid, kind, traceback.format_exc())
                 why = ("сборка шла дольше 30 минут и остановлена" if isinstance(e, subprocess.TimeoutExpired)
                        else f"{type(e).__name__}: {e}")
-                self.ui.send(f"❌ #{pid}: сборка упала: {why[:300]}\nПодробно: /лог и /лог сборка {pid}")
+                again = None
+                if kind == "final" and (db.get(pid) or {}).get("stage") == "rendering":
+                    db.update(pid, stage="voiced")    # иначе ролик навсегда «на сборке»: ни пересборки, ни правок
+                    again = kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")])
+                self.ui.send(f"❌ #{pid}: сборка упала: {why[:300]}\nПодробно: /лог и /лог сборка {pid}", again)
             finally:
                 self.active = None
                 self.renders.task_done()
@@ -516,6 +598,16 @@ class Service:
             self.after_preview(pid, out, job_done, warnings, auto_round)
             shutil.rmtree(work, ignore_errors=True)
         elif ok:
+            now = (db.get(pid) or {}).get("stage")
+            if now in ("approved", "voiced", "cancelled"):
+                # пока собиралось, фразу перезаписали («🔁») или ролик отменили — это видео уже устарело
+                log.info("сборка #%s устарела (этап %s) — не сохраняю", pid, now)
+                self.ui.send(f"ℹ️ #{pid} отменён — это видео не сохраняю." if now == "cancelled" else
+                             f"ℹ️ #{pid}: видео выше собрано со старым дублем — его не смотри. "
+                             + ("Новое уже собирается." if now == "voiced" else
+                                "Соберу заново, как только запишешь фразу."))
+                shutil.rmtree(work, ignore_errors=True)
+                return
             db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
             media.mark_used(media.ids_in_script(p["script"]), pid)
             self.check_video(pid, out, job_done, kind, warnings)
@@ -528,7 +620,8 @@ class Service:
                 self.ui.send(f"❌ #{pid}: превью не собралось.\nПричина: {why}{more}",
                              kb([("🔁 Превью ещё раз", f"a|preview|{pid}")]))
             else:
-                db.update(pid, stage="voiced")
+                if (db.get(pid) or {}).get("stage") == "rendering":   # не «approved» после «🔁» во время сборки
+                    db.update(pid, stage="voiced")
                 self.ui.send(f"❌ #{pid}: ошибка сборки.\nПричина: {why}{more}",
                              kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
 
@@ -640,14 +733,35 @@ class Service:
         btns = None
         if review.important(res):
             if rnd <= 3:
-                btns = kb([("🛠 Исправить по замечаниям", f"a|autofix|{pid}"), ("👌 Оставить", f"a|noop|0")])
+                btns = kb([("🛠 Исправить по замечаниям", f"a|autofix|{pid}"), ("👌 Оставить", f"a|keep|{pid}")])
             else:   # не гоняться за идеалом бесконечно — решает автор
                 text += "\n\nЭто уже 4-я проверка. Если ролик понятен — смело одобряй."
+        nxt = self.next_row(pid) if kind == "final" else None
+        if nxt:            # готовое видео: следующий ролик — только когда автор закончит с этим
+            btns = (btns or []) + [nxt]
+            text += "\n\nЗакончишь с этим роликом — «🎙 Следующий ролик»."
         self.ui.send(text, btns)
 
     def check_video(self, pid, video, job_path, kind, warnings=None):
         """Автопроверка готового видео: технические замеры + взгляд Claude на раскадровку."""
-        self._show_review(pid, self._review(pid, video, job_path, warnings), kind)
+        res = self._review(pid, video, job_path, warnings)
+        if res is None:                          # проверка не сработала — следующий ролик всё равно предложить
+            nxt = self.next_row(pid)
+            if nxt:
+                self.ui.send(f"🎬 #{pid} готов (проверка не сработала — посмотри сама). Закончишь с ним — "
+                             "«🎙 Следующий ролик».", kb(nxt))
+            return
+        self._show_review(pid, res, kind)
+
+    def keep(self, pid):
+        """«👌 Оставить» под проверкой: замечания не исправляем; дальше — что логично для этого этапа."""
+        p = db.get(pid) if pid else None
+        stage = p["stage"] if p else ""
+        nxt = (self.next_row(pid) if stage in ("ready", "published") else
+               [("🎙 Записать", f"a|rec|{pid}")] if stage == "approved" else
+               [("✅ Одобрить", f"a|approve|{pid}")] if stage == "review" else None)
+        self.ui.send(f"👌 Хорошо, #{pid} оставляю как есть." if p else "👌 Хорошо, оставляю как есть.",
+                     kb(nxt) if nxt else None)
 
     def autofix(self, pid):
         saved = db.kv_get(f"review_{pid}")
@@ -707,7 +821,7 @@ class Service:
         p = db.get(pid)
         if p and p["stage"] in ("voiced", "ready") and self._missing(p) is None:
             db.update(pid, stage="voiced")
-            self.renders.put((pid, "final"))
+            self._queue_final(pid)
             self.ui.send(f"🏭 #{pid} снова на сборке.")
 
     # ---------------- ЗАГОТОВКИ И ПУБЛИКАЦИЯ ----------------
@@ -721,7 +835,8 @@ class Service:
         if p:
             db.update(pid, stage="published")
             sheets.set_status(p["row"], "Опубликовано")
-            self.ui.send(f"🎉 #{pid} отмечен как опубликованный.")
+            nxt = self.next_row(pid)
+            self.ui.send(f"🎉 #{pid} отмечен как опубликованный.", kb(nxt) if nxt else None)
 
     def queue_summary(self):
         def line(p):
@@ -1131,8 +1246,10 @@ class Service:
         db.update(pid, stage="published")
         sheets.set_status(p["row"], "Опубликовано")
         nxt = publish.free_days(1)[0]
+        row = self.next_row(pid)                 # ролик готов и запланирован — можно записывать следующий
         self.ui.send(f"🗓 #{pid} стоит на {publish.human(day)}, {publish.PUB_HOUR}:00. "
-                     f"Следующий свободный день: {publish.human(nxt)}.\n/расписание — весь план.")
+                     f"Следующий свободный день: {publish.human(nxt)}.\n/расписание — весь план.",
+                     kb(row) if row else None)
 
     def schedule(self, arg=""):
         import datetime as _dt
