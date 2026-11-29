@@ -2,38 +2,37 @@
 
 Как это работает:
   1. Claude присылает архив обновления (zip) → Гала пересылает его боту.
-  2. Бот проверяет архив на копии кода (файлы только из разрешённых папок, код компилируется и импортируется).
-  3. По кнопке «Применить»: копирует файлы, сохраняет версию в git (и отправляет на GitHub, если в .env есть
-     GITHUB_TOKEN), и перезапускается. systemd поднимает его снова через ~10 секунд.
-  /откат — вернуть предыдущую версию, /обновить — забрать свежий код с GitHub, /версия — что сейчас стоит.
+  2. Бот проверяет архив на копии кода: файлы только из разрешённых папок; если менялся список библиотек —
+     ставит их и проверяет, что pip справился; код компилируется и импортируется; и ПРОБА ЗАПУСКА — новая версия
+     на копии базы создаёт сервис и все обработчики и отвечает на безопасные команды и кнопки через поддельный
+     Telegram (bot/guard.py, без ключей и сети). Не прошло — «не применено», бот работает как раньше.
+  3. По кнопке «Применить»: проверка ещё раз, копирует файлы, сохраняет версию в git (и отправляет на GitHub,
+     если в .env есть GITHUB_TOKEN; токен не попадает в командную строку) и перезапускается.
+     Сторож (bot/guard.py) следит за запуском: 3 неудачных старта подряд → сам возвращает прежнюю версию.
+  /откат — список прежних версий (кнопкой выбрать нужную), /обновить — забрать свежий код с GitHub,
+  /версия — что сейчас стоит.
 """
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import zipfile
 
-from . import config as C
+from . import config as C, guard, logbuf
 
 ALLOWED_DIRS = ("bot/", "factory/", "jobs/", "assets/")
 ALLOWED_FILES = ("requirements.txt", "requirements-bot.txt", "install.sh", "README.md")
 SKIP_PARTS = ("__pycache__", ".git", ".venv", "data/", ".env", "google.json")
-REPO = os.environ.get("GITHUB_REPO", "biggalymzhan-netizen/gylym-alemi-factory")
-TOKEN = os.environ.get("GITHUB_TOKEN", "")
+SECRET_HINTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY")
+PROBE_TOKEN = "123456789:PROBE-not-a-real-token-000000000000"
+PROBE_CHAT = "777000"
+last_probe = ""          # итог последней пробы — для сообщения «✅ Проверка пройдена»
 
 
 def _git(*args, check=True):
-    r = subprocess.run(["git", "-c", "user.name=Gylym bot", "-c", "user.email=bot@gylym.local", *args],
-                       cwd=C.ROOT, capture_output=True, text=True, timeout=120,
-                       env=dict(os.environ, TZ=os.environ.get("TZ_LOCAL", "Asia/Almaty")))
-    if check and r.returncode != 0:
-        raise RuntimeError((r.stderr or r.stdout).strip()[-400:])
-    return r.stdout.strip()
-
-
-def _push_url():
-    return f"https://x-access-token:{TOKEN}@github.com/{REPO}.git"
+    return guard.git(*args, cwd=C.ROOT, check=check)
 
 
 def version():
@@ -72,8 +71,62 @@ def _members(z):
     return out
 
 
+def _probe_env(tmp):
+    """Окружение для проверки: без настоящих ключей (проба не может ни потратить деньги, ни написать в чат)."""
+    env = {k: v for k, v in os.environ.items() if not any(h in k.upper() for h in SECRET_HINTS)}
+    env.pop("GYLYM_GUARDED", None)
+    env.update(DATA_DIR=os.path.join(tmp, "data"), PYTHONDONTWRITEBYTECODE="1",
+               TELEGRAM_BOT_TOKEN=PROBE_TOKEN, TELEGRAM_CHAT_ID=PROBE_CHAT, ANTHROPIC_API_KEY="",
+               GEMINI_API_KEY="", YOUTUBE_API_KEY="", GITHUB_TOKEN="",
+               GOOGLE_CREDENTIALS=os.path.join(tmp, "no-google.json"),
+               LOOK_FILE=os.path.join(tmp, "data", "look.json"),
+               GIT_CEILING_DIRECTORIES=os.path.dirname(tmp))
+    return env
+
+
+def _copy_data(dst):
+    """Копия базы (через sqlite backup — целая, даже если бот сейчас в неё пишет) и настроек вида."""
+    os.makedirs(dst, exist_ok=True)
+    if os.path.exists(C.DB_PATH):
+        src, out = sqlite3.connect(C.DB_PATH, timeout=30), sqlite3.connect(os.path.join(dst, "bot.db"))
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+            src.close()
+    look = os.environ.get("LOOK_FILE") or os.path.join(C.DATA, "look.json")
+    if os.path.exists(look):
+        shutil.copy(look, os.path.join(dst, "look.json"))
+
+
+def _step(args, tmp, env, timeout, fail, report=False):
+    """report=True — у шага свой отчёт в stdout (проба): показываем его, а не журнал."""
+    try:
+        r = subprocess.run([sys.executable, *args], cwd=tmp, env=env, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{fail}: не уложилось в {max(1, timeout // 60)} мин.") from None
+    if r.returncode != 0:
+        out = (r.stdout or "").strip() if report and (r.stdout or "").strip() else \
+            ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        raise ValueError(f"{fail}:\n" + logbuf.mask(out)[-900:])
+    return r.stdout or ""
+
+
+def _same(a, b):
+    try:
+        return open(a, "rb").read() == open(b, "rb").read()
+    except OSError:
+        return False
+
+
+COMPILE = ("import compileall,sys; ok=compileall.compile_dir('bot',quiet=1) and "
+           "compileall.compile_dir('factory',quiet=1); sys.exit(0 if ok else 1)")
+
+
 def check(zip_path):
     """Проверить архив на копии проекта. Возвращает список файлов. Ошибка — исключение с понятным текстом."""
+    global last_probe
     with zipfile.ZipFile(zip_path) as z:
         files = _members(z)
         tmp = tempfile.mkdtemp(prefix="gylym-check-")
@@ -87,17 +140,19 @@ def check(zip_path):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 with z.open(n) as src, open(dst, "wb") as f:
                     shutil.copyfileobj(src, f)
-            env = dict(os.environ, DATA_DIR=os.path.join(tmp, "data"), PYTHONDONTWRITEBYTECODE="1")
-            r = subprocess.run([sys.executable, "-c",
-                                "import compileall,sys; ok=compileall.compile_dir('bot',quiet=1) and "
-                                "compileall.compile_dir('factory',quiet=1); sys.exit(0 if ok else 1)"],
-                               cwd=tmp, env=env, capture_output=True, text=True, timeout=120)
-            if r.returncode != 0:
-                raise ValueError("Код не компилируется:\n" + (r.stdout + r.stderr)[-500:])
-            r = subprocess.run([sys.executable, "-c", "import factory.scenes, factory.render, bot.service, bot.main"],
-                               cwd=tmp, env=env, capture_output=True, text=True, timeout=180)
-            if r.returncode != 0:
-                raise ValueError("Код не запускается:\n" + r.stderr[-500:])
+            env = _probe_env(tmp)
+            req = os.path.join(tmp, "requirements-bot.txt")
+            if os.path.exists(req) and not _same(req, os.path.join(C.ROOT, "requirements-bot.txt")):
+                ok, tail = guard.pip_install(req)        # новые библиотеки нужны уже для пробы
+                if not ok:
+                    raise ValueError("Библиотеки не установились (pip):\n" + tail)
+            _step(["-c", COMPILE], tmp, env, 120, "Код не компилируется")
+            _step(["-c", "import factory.scenes, factory.render, bot.service, bot.main"], tmp, env, 180,
+                  "Код не запускается")
+            _copy_data(os.path.join(tmp, "data"))
+            out = _step(["-m", "bot.guard", "probe"], tmp, env, 300,
+                        "Проба запуска не прошла (новая версия на копии базы)", report=True)
+            last_probe = next((x for x in out.splitlines() if x.startswith("Проба:")), "")
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return [rel for _, rel in files]
@@ -111,27 +166,10 @@ def _sync_github():
         pass
 
 
-def _push():
-    if not TOKEN:
-        return "⚠️ GITHUB_TOKEN нет в .env — изменения сохранены только на сервере (на GitHub не отправлены)."
-    try:
-        subprocess.run(["git", "push", "-q", _push_url(), "HEAD:main"], cwd=C.ROOT, capture_output=True,
-                       text=True, timeout=120, check=True)
-        return "☁️ Отправлено на GitHub."
-    except subprocess.CalledProcessError as e:
-        err = (e.stderr or "").replace(TOKEN, "***")[-300:]
-        return f"⚠️ На GitHub не отправилось: {err}"
-
-
-def _pip_if_needed(changed):
-    if any(f.startswith("requirements") for f in changed):
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
-                        os.path.join(C.ROOT, "requirements-bot.txt")], cwd=C.ROOT, timeout=900)
-
-
 def apply(zip_path, note=""):
     files = check(zip_path)
     _sync_github()
+    guard.remember_good()                 # текущая версия работает (она принимает обновление) — для автоотката
     with zipfile.ZipFile(zip_path) as z:
         for n, rel in _members(z):
             dst = os.path.join(C.ROOT, rel)
@@ -143,28 +181,49 @@ def apply(zip_path, note=""):
         return files, "Изменений нет — эти файлы уже стоят.", False
     short = ", ".join(os.path.basename(f) for f in files[:6]) + ("…" if len(files) > 6 else "")
     _git("commit", "-q", "-m", f"Обновление из Telegram: {note or short}")
-    _pip_if_needed(files)
-    return files, _push(), True
+    return files, guard.push(), True
 
 
-def rollback():
+def versions(n=8):
+    return guard.versions(n)
+
+
+def rollback(target=None):
+    """Вернуть прежнюю версию (target — начало номера коммита из /откат; None — предыдущую).
+    Возвращает (версия, текст про GitHub, изменилось ли что-то)."""
     _sync_github()
-    last = _git("log", "-1", "--format=%s")
-    _git("revert", "--no-edit", "HEAD")
-    changed = _git("diff", "--name-only", "HEAD~1", "HEAD").splitlines()
-    _pip_if_needed(changed)
-    return last, _push()
+    cands = guard.versions(8)
+    if target:
+        v = next((x for x in cands if x["sha"].startswith(target)), None) or guard.describe(target)
+    else:
+        v = cands[0] if cands else None
+    if not v:
+        raise RuntimeError("прежней версии нет.")
+    before = guard.head()[0]
+    new = guard.restore(v["sha"], f"↩️ Откат: вернула версию «{v['name']}» ({v['date']})")
+    if not new:
+        return v, "", False
+    note = ""
+    if guard.requirements_changed(before, new):
+        ok, tail = guard.pip_install()
+        note = "" if ok else f"\n⚠️ Библиотеки не поставились: {tail}"
+    return v, guard.push() + note, True
 
 
 def pull():
+    """Забрать код с GitHub. Возвращает (список изменённых файлов или None, предупреждение)."""
     before = _git("rev-parse", "HEAD")
+    guard.remember_good()
     _git("pull", "--ff-only", "-q")
     after = _git("rev-parse", "HEAD")
     if before == after:
-        return None
+        return None, ""
     changed = _git("diff", "--name-only", before, after).splitlines()
-    _pip_if_needed(changed)
-    return changed
+    note = ""
+    if any(f.startswith("requirements") for f in changed):
+        ok, tail = guard.pip_install()
+        note = "" if ok else f"⚠️ Библиотеки не поставились: {tail}"
+    return changed, note
 
 
 def restart_later(delay=2.0):

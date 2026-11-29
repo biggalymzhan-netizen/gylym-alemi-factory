@@ -2,6 +2,8 @@
 # Установка бота «Ғылым әлемі» на чистый сервер Ubuntu 24.04.
 # Запуск (под root):
 #   curl -fsSL https://raw.githubusercontent.com/biggalymzhan-netizen/gylym-alemi-factory/main/install.sh | bash
+# Только обновить службу (бот запускается через сторожа bot/guard.py), ничего не переустанавливая:
+#   bash /opt/gylym/install.sh --service
 set -euo pipefail
 
 REPO="${REPO:-https://github.com/biggalymzhan-netizen/gylym-alemi-factory.git}"
@@ -10,6 +12,51 @@ USER_NAME="gylym"
 say() { echo -e "\n\033[1;36m▶ $*\033[0m"; }
 
 [ "$(id -u)" = "0" ] || { echo "Запусти под root"; exit 1; }
+
+write_service() {
+# Бот запускается через сторожа: 3 неудачных старта новой версии подряд → сторож сам вернёт прежнюю.
+cat > /etc/systemd/system/gylym-bot.service <<EOF
+[Unit]
+Description=Gylym Alemi Telegram bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=$USER_NAME
+WorkingDirectory=$DIR
+ExecStart=$DIR/.venv/bin/python -m bot.guard
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > /usr/local/bin/gylym-update <<EOF
+#!/usr/bin/env bash
+# Обновить бота после изменений на GitHub (не запустится 3 раза подряд — сторож вернёт прежнюю версию)
+set -e
+sudo -u $USER_NAME git -C $DIR pull
+sudo -u $USER_NAME $DIR/.venv/bin/pip install -q -r $DIR/requirements-bot.txt
+systemctl restart gylym-bot
+echo "✓ Обновлено и перезапущено"
+EOF
+chmod +x /usr/local/bin/gylym-update
+}
+
+if [ "${1:-}" = "--service" ]; then
+  [ -f "$DIR/bot/guard.py" ] || { echo "Нет $DIR/bot/guard.py — сначала примени обновление со сторожем."; exit 1; }
+  write_service
+  systemctl daemon-reload
+  systemctl restart gylym-bot
+  sleep 8
+  systemctl --no-pager --lines=5 status gylym-bot || true
+  echo -e "\n\033[1;32m✓ Служба обновлена: бот запускается через сторожа. В Telegram придёт «🟢 Бот запущен».\033[0m"
+  exit 0
+fi
+
 [ -z "${NO_TTY:-}" ] && exec < /dev/tty   # чтобы вопросы работали даже при запуске через curl | bash
 
 say "0/7 Проверка сети…"
@@ -97,34 +144,7 @@ if [ ! -f "$GJ" ]; then
 fi
 
 say "7/7 Автозапуск…"
-cat > /etc/systemd/system/gylym-bot.service <<EOF
-[Unit]
-Description=Gylym Alemi Telegram bot
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=$USER_NAME
-WorkingDirectory=$DIR
-ExecStart=$DIR/.venv/bin/python -m bot.main
-Restart=always
-RestartSec=10
-Environment=PYTHONUNBUFFERED=1
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-cat > /usr/local/bin/gylym-update <<EOF
-#!/usr/bin/env bash
-# Обновить бота после изменений на GitHub
-set -e
-sudo -u $USER_NAME git -C $DIR pull
-sudo -u $USER_NAME $DIR/.venv/bin/pip install -q -r $DIR/requirements-bot.txt
-systemctl restart gylym-bot
-echo "✓ Обновлено и перезапущено"
-EOF
-chmod +x /usr/local/bin/gylym-update
+write_service
 
 echo
 read -rp "Ты выключила триггеры в старом боте (Apps Script)? [y/n] " OK
@@ -140,4 +160,4 @@ if [ "$OK" = "y" ]; then
 else
   echo "Выключи триггеры и запусти бота командой:  systemctl start gylym-bot"
 fi
-echo "Журнал бота:  journalctl -u gylym-bot -f      Обновление:  gylym-update"
+echo "Журнал бота:  journalctl -u gylym-bot -f  (или /лог в Telegram)      Обновление:  gylym-update"

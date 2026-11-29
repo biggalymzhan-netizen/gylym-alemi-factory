@@ -12,9 +12,10 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import traceback
 
-from . import agent, config as C, db, ideas, media, publish, review, sheets
+from . import agent, config as C, db, ideas, logbuf, media, publish, review, sheets
 from factory import look as LOOK
 
 LOOK_FILE = os.path.join(C.DATA, "look.json")
@@ -438,9 +439,11 @@ class Service:
             self.active = (pid, kind)
             try:
                 self.render(pid, kind, auto_round)
-            except Exception:
-                log.error(traceback.format_exc())
-                self.ui.send(f"❌ #{pid}: сборка упала, подробности в журнале сервера.")
+            except Exception as e:
+                log.error("сборка #%s (%s) упала:\n%s", pid, kind, traceback.format_exc())
+                why = ("сборка шла дольше 30 минут и остановлена" if isinstance(e, subprocess.TimeoutExpired)
+                       else f"{type(e).__name__}: {e}")
+                self.ui.send(f"❌ #{pid}: сборка упала: {why[:300]}\nПодробно: /лог и /лог сборка {pid}")
             finally:
                 self.active = None
                 self.renders.task_done()
@@ -495,10 +498,18 @@ class Service:
         json.dump(self._job(p, preview), open(job_path, "w", encoding="utf-8"), ensure_ascii=False)
         out = os.path.join(work, "preview.mp4") if preview else os.path.join(C.VIDEOS_DIR, f"{pid}.mp4")
         env = dict(os.environ, VIDEO_OUT=out, BUILD_DIR=os.path.join(work, "b"))
-        r = subprocess.run([sys.executable, "-m", "factory.render", job_path], cwd=C.ROOT, env=env,
-                           capture_output=True, text=True, timeout=1800)
+        t0 = time.time()
+        try:
+            r = subprocess.run([sys.executable, "-m", "factory.render", job_path], cwd=C.ROOT, env=env,
+                               capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired as e:
+            dec = lambda x: x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
+            logbuf.save_build(pid, kind, False, dec(e.stdout), dec(e.stderr), time.time() - t0,
+                              note="Остановлено: дольше 30 минут.")
+            raise
         m = re.search(r"TG_MSG_ID=(\d+)", r.stdout or "")
         ok = r.returncode == 0 and os.path.exists(out)
+        logbuf.save_build(pid, kind, ok, r.stdout, r.stderr, time.time() - t0)
         warnings = self._factory_warnings(os.path.join(work, "b", "warnings.json"))
         job_done = os.path.join(work, "b", "job.json")
         if ok and preview:
@@ -510,13 +521,16 @@ class Service:
             self.check_video(pid, out, job_done, kind, warnings)
             shutil.rmtree(work, ignore_errors=True)
         else:
-            tail = (r.stderr or r.stdout or "")[-600:]
+            why = logbuf.reason(r.stderr or r.stdout) if r.returncode != 0 else "завод не выдал видеофайл"
+            log.warning("сборка #%s (%s) не удалась: %s", pid, kind, why)
+            more = f"\nПодробно: /лог сборка {pid}"
             if preview:
-                self.ui.send(f"❌ #{pid}: превью не собралось.\n{tail}",
+                self.ui.send(f"❌ #{pid}: превью не собралось.\nПричина: {why}{more}",
                              kb([("🔁 Превью ещё раз", f"a|preview|{pid}")]))
             else:
                 db.update(pid, stage="voiced")
-                self.ui.send(f"❌ #{pid}: ошибка сборки.\n{tail}", kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
+                self.ui.send(f"❌ #{pid}: ошибка сборки.\nПричина: {why}{more}",
+                             kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]))
 
     def _factory_warnings(self, path):
         try:
@@ -575,7 +589,8 @@ class Service:
         if mid:
             db.update(pid, preview_msg_id=mid)
         else:
-            self.ui.send(f"⚠️ #{pid}: превью собрано, но Telegram его не принял. Правку можно написать ответом на сценарий.",
+            self.ui.send(f"⚠️ #{pid}: превью собрано, но Telegram его не принял (причина — /лог). "
+                         "Правку можно написать ответом на сценарий.",
                          kb([("🔁 Превью ещё раз", f"a|preview|{pid}")]))
         fixed = db.kv_get(f"auto_log_{pid}", []) or []
         self._show_review(pid, res, "preview", fixed)
@@ -790,8 +805,8 @@ class Service:
             try:
                 self._media_one(*item)
             except Exception as e:
-                log.error(traceback.format_exc())
-                self.ui.send(f"⚠️ Кадр не сохранился: {e}")
+                log.error("кадр не сохранился:\n%s", traceback.format_exc())
+                self.ui.send(f"⚠️ Кадр не сохранился: {e}\nПодробно: /лог")
             finally:
                 self.media_q.task_done()
             if self.media_q.empty():
@@ -1144,20 +1159,23 @@ class Service:
         self.ui.send(publish.schedule_text(), kb([("📤 Пакеты для всех готовых", "a|puball|0")]))
 
     def backup(self):
-        """Копия базы проектов в Telegram (раз в неделю): на случай поломки сервера."""
-        try:
-            import requests
-            if os.path.exists(LOOK.file_path()):
-                with open(LOOK.file_path(), "rb") as f:
-                    requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendDocument",
-                                  data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": "💾 Настройки вида (look.json)"},
-                                  files={"document": ("look.json", f)}, timeout=60)
-            with open(C.DB_PATH, "rb") as f:
-                requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendDocument",
-                              data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": "💾 Резервная копия базы бота (bot.db)"},
-                              files={"document": ("bot.db", f)}, timeout=60)
-        except Exception as e:
-            log.warning("backup: %s", e)
+        """Копия базы проектов в Telegram (раз в неделю): на случай поломки сервера. Сбой — сообщением."""
+        import requests
+        for path, name, cap in ((LOOK.file_path(), "look.json", "💾 Настройки вида (look.json)"),
+                                (C.DB_PATH, "bot.db", "💾 Резервная копия базы бота (bot.db)")):
+            if name == "look.json" and not os.path.exists(path):
+                continue
+            try:
+                with open(path, "rb") as f:
+                    r = requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendDocument",
+                                      data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": cap},
+                                      files={"document": (name, f)}, timeout=120).json()
+                if not r.get("ok"):
+                    raise RuntimeError(r.get("description") or "Telegram не принял файл")
+            except Exception as e:
+                log.warning("копия %s не отправилась: %s", name, e)
+                self.ui.send(f"⚠️ Резервная копия {name} не отправилась: {str(e)[:300]}\nПовторить: /копия. "
+                             "Подробно: /лог")
 
     def cleanup(self, days=30):
         """Удалить с сервера видео опубликованных роликов старше N дней (в Telegram они остаются)."""

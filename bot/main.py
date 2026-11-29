@@ -1,20 +1,30 @@
-"""Telegram-бот «Ғылым әлемі» на сервере.  Запуск:  python -m bot.main"""
+"""Telegram-бот «Ғылым әлемі» на сервере.  Запуск:  python -m bot.guard  (сторож, он запускает этот файл)
+или по-старому  python -m bot.main."""
+import os
+import sys
+
+if __name__ == "__main__" and not os.environ.get("GYLYM_GUARDED"):
+    try:                       # служба ещё запускает bot.main напрямую — учёт запусков и автооткат делаем здесь
+        from bot import guard as _guard
+        _guard.boot()
+    except Exception as _e:
+        print("guard:", _e, file=sys.stderr)
+
 import asyncio
 import datetime
 import json
 import logging
-import os
+import re
 import zoneinfo
 
 import requests
 from telegram import Update
 from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
-from . import config as C, db, media, publish, selfupdate, sheets
+from . import config as C, db, guard, logbuf, media, publish, selfupdate, sheets
 from .service import Service
 
-logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
-logging.getLogger("httpx").setLevel(logging.WARNING)
+logbuf.setup()             # журнал: экран + data/logs (для /лог), ключи везде скрыты
 log = logging.getLogger("bot")
 
 HELP = """🐆 Ғылым әлемі — команды
@@ -60,11 +70,12 @@ HELP = """🐆 Ғылым әлемі — команды
 /контроль — вкл/выкл проверку глазами Claude (технические проверки всегда)
 /дорисовать — чего не хватило заводу (пришли этот список Claude в чат — доделает пачкой)
 /копия — прислать резервную копию базы
+/лог — последние ошибки и предупреждения (/лог сборка — журнал сборки видео, /лог файл — весь журнал)
 
 Обновление бота (можно с телефона):
 перешли боту архив обновления (.zip) от Claude → «✅ Применить»
 /версия — что сейчас стоит
-/откат — вернуть предыдущую версию
+/откат — вернуть одну из прежних версий (список кнопками)
 /обновить — забрать свежий код с GitHub"""
 
 
@@ -73,52 +84,78 @@ def _markup(buttons):
 
 
 class TelegramUI:
-    """Синхронная отправка (вызывается из рабочих потоков)."""
+    """Синхронная отправка (вызывается из рабочих потоков). Всё, что уходит в чат, — без ключей.
+    Если Telegram что-то не принял — об этом короткое сообщение (раньше было видно только в журнале сервера)."""
     api = property(lambda self: f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}")
 
+    def _rejected(self, what, r, text=""):
+        desc = (r or {}).get("description") or "без объяснения"
+        log.warning("Telegram не принял %s: %s | %s", what, desc, (text or "")[:120])
+        note = f"⚠️ Telegram не принял {what}: {desc}" + (f"\nНачало: «{text[:150]}»" if text else "") + \
+            "\nПодробно: /лог"
+        try:
+            requests.post(f"{self.api}/sendMessage", json={"chat_id": C.TELEGRAM_CHAT_ID,
+                                                           "text": logbuf.mask(note)[:4000]}, timeout=30)
+        except Exception:
+            pass
+
+    def _post(self, method, what, text="", timeout=60, **kw):
+        try:
+            r = requests.post(f"{self.api}/{method}", timeout=timeout, **kw).json()
+        except Exception as e:
+            log.warning("%s: %s", what, e)            # сети нет — в чат уже не написать, остаётся /лог
+            return None
+        if not r.get("ok"):
+            self._rejected(what, r, text)
+            return None
+        return r.get("result")
+
     def photo(self, path, caption=""):
+        caption = logbuf.mask(caption)[:1000]
         try:
             with open(path, "rb") as f:
-                requests.post(f"{self.api}/sendPhoto", data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption[:1000]},
-                              files={"photo": f}, timeout=60)
-        except Exception as e:
+                return self._post("sendPhoto", "фото", caption, data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption},
+                                  files={"photo": f})
+        except OSError as e:
             log.warning("photo: %s", e)
 
     def audio(self, path, caption="", buttons=None):
-        data = {"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption[:1000]}
+        caption = logbuf.mask(caption)[:1000]
+        data = {"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption}
         if buttons:
             data["reply_markup"] = json.dumps(_markup(buttons))
         try:
             with open(path, "rb") as f:
-                requests.post(f"{self.api}/sendAudio", data=data, files={"audio": (os.path.basename(path), f)},
-                              timeout=120)
-        except Exception as e:
+                return self._post("sendAudio", "аудио", caption, timeout=120, data=data,
+                                  files={"audio": (os.path.basename(path), f)})
+        except OSError as e:
             log.warning("audio: %s", e)
+
+    def document(self, path, caption=""):
+        caption = logbuf.mask(caption)[:1000]
+        try:
+            with open(path, "rb") as f:
+                return self._post("sendDocument", "файл", caption, timeout=120,
+                                  data={"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption},
+                                  files={"document": (os.path.basename(path), f)})
+        except OSError as e:
+            log.warning("document: %s", e)
 
     def copy(self, message_id):
         """Повторить своё же сообщение (видео) — без повторной загрузки файла."""
-        try:
-            requests.post(f"{self.api}/copyMessage", json={"chat_id": C.TELEGRAM_CHAT_ID,
-                                                           "from_chat_id": C.TELEGRAM_CHAT_ID,
-                                                           "message_id": message_id}, timeout=30)
-        except Exception as e:
-            log.warning("copy: %s", e)
+        return self._post("copyMessage", "повтор видео", timeout=30,
+                          json={"chat_id": C.TELEGRAM_CHAT_ID, "from_chat_id": C.TELEGRAM_CHAT_ID,
+                                "message_id": message_id})
 
     def send(self, text, buttons=None, html=False):
-        body = {"chat_id": C.TELEGRAM_CHAT_ID, "text": text[:4000]}
+        text = logbuf.mask(text)[:4000]
+        body = {"chat_id": C.TELEGRAM_CHAT_ID, "text": text}
         if html:
             body["parse_mode"] = "HTML"
         if buttons:
             body["reply_markup"] = _markup(buttons)
-        try:
-            r = requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendMessage",
-                              json=body, timeout=30).json()
-            if not r.get("ok"):
-                log.warning("Telegram не принял сообщение: %s | текст: %s", r.get("description"), text[:120])
-            return r.get("result", {}).get("message_id")
-        except Exception as e:
-            log.warning("send: %s", e)
-            return None
+        res = self._post("sendMessage", "сообщение", text, timeout=30, json=body)
+        return res.get("message_id") if isinstance(res, dict) else None
 
 
 ui = TelegramUI()
@@ -140,7 +177,7 @@ async def run(fn, *args):
             await asyncio.to_thread(fn, *args)
         except BaseException as e:
             log.exception("job %s", getattr(fn, "__name__", fn))
-            ui.send(f"⚠️ Ошибка ({getattr(fn, '__name__', '')}): {e}")
+            ui.send(f"⚠️ Ошибка ({getattr(fn, '__name__', '')}): {e}\nПодробно: /лог")
     t = asyncio.create_task(job())
     JOBS.add(t)
     t.add_done_callback(JOBS.discard)
@@ -219,8 +256,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif cmd in ("/версия", "/version"):
         ui.send("🔖 Версия: " + selfupdate.version())
     elif cmd in ("/откат", "/rollback"):
-        ui.send("Вернуть предыдущую версию?\nСейчас: " + selfupdate.version(),
-                [[("↩️ Да, откатить", "a|rollback|0")]])
+        rollback_menu()
+    elif cmd in ("/лог", "/log", "/логи", "/logs"):
+        arg = text.split(None, 1)[1].strip().lower() if len(text.split()) > 1 else ""
+        if arg.startswith(("сборк", "build")):
+            m = re.search(r"\d+", arg)
+            ui.send(logbuf.build_text(int(m.group()) if m else None))
+        elif arg in ("файл", "file", "весь", "всё", "все"):
+            await run(send_log_file)
+        else:
+            ui.send(logbuf.errors_text(int(arg) if arg.isdigit() else 30))
     elif cmd in ("/обновить", "/update"):
         await run(do_pull)
     elif cmd in ("/запись", "/rec", "/озвучка"):
@@ -357,7 +402,9 @@ def check_update(name):
         ui.send(f"❌ Обновление не прошло проверку, ничего не менял.\n{e}")
         return
     db.kv_set("update_name", name)
+    probe = selfupdate.last_probe.replace("Проба:", "🧪 Проба запуска на копии базы:") if selfupdate.last_probe else ""
     ui.send(f"✅ Проверка пройдена. Файлов: {len(files)}\n" + "\n".join("• " + x for x in files[:15]) +
+            (f"\n{probe} — без ошибок." if probe else "") +
             "\n\nПрименить? Бот перезапустится (≈15 секунд).",
             [[("✅ Применить", "a|apply|0"), ("✖️ Не надо", "a|noapply|0")]])
 
@@ -370,10 +417,12 @@ def do_apply():
         ui.send("⏳ Сейчас собирается видео. Нажми «Применить» ещё раз, когда оно придёт.",
                 [[("✅ Применить", "a|apply|0")]])
         return
+    ui.send("⏳ Проверяю ещё раз на копии и применяю (до пары минут)…")
     try:
         files, push, changed = selfupdate.apply(UPDATE_ZIP, db.kv_get("update_name", ""))
     except Exception as e:
-        ui.send(f"❌ Не удалось применить, бот работает на старой версии.\n{e}")
+        log.warning("обновление не применено: %s", e)
+        ui.send(f"❌ Не применено, бот работает на прежней версии.\n{e}")
         return
     os.remove(UPDATE_ZIP)
     if not changed:
@@ -383,16 +432,40 @@ def do_apply():
     selfupdate.restart_later()
 
 
-def do_rollback():
+def rollback_menu():
+    """/откат: прежние версии кнопками (новые сверху). Отменённые откатом в список не попадают,
+    поэтому второй /откат ведёт ещё на шаг назад."""
+    vs = selfupdate.versions(8)
+    if not vs:
+        ui.send("Прежних версий нет — откатывать некуда.\nСейчас: " + selfupdate.version())
+        return
+    ui.send("↩️ К какой версии вернуться? Сейчас:\n" + selfupdate.version() +
+            "\n\nНажми нужную — бот перезапустится (≈15 с). Новую версию потом можно вернуть, "
+            "переслав её архив ещё раз.",
+            [[(f"{i}) {v['date']} · {v['name'][:34]}", f"a|rollto|{v['sha'][:12]}")] for i, v in enumerate(vs, 1)])
+
+
+def send_log_file():
+    path = logbuf.log_file()
+    if not path:
+        ui.send("Журнала пока нет.")
+        return
+    ui.document(path, "📋 Журнал бота (ключи скрыты). Можно переслать Claude.")
+
+
+def do_rollback(target=None):
     if busy():
         ui.send("⏳ Сейчас собирается видео — откат после неё.")
         return
     try:
-        last, push = selfupdate.rollback()
+        v, push, changed = selfupdate.rollback(target)
     except Exception as e:
         ui.send(f"❌ Откат не получился: {e}")
         return
-    ui.send(f"↩️ Отменено: «{last}». {push}\nПерезапускаюсь…")
+    if not changed:
+        ui.send(f"ℹ️ Версия «{v['name']}» уже стоит.")
+        return
+    ui.send(f"↩️ Вернула версию «{v['name']}» ({v['date']}). {push}\nПерезапускаюсь…")
     selfupdate.restart_later()
 
 
@@ -401,14 +474,15 @@ def do_pull():
         ui.send("⏳ Сейчас собирается видео — обновлюсь после неё. Повтори /обновить позже.")
         return
     try:
-        changed = selfupdate.pull()
+        changed, note = selfupdate.pull()
     except Exception as e:
         ui.send(f"❌ С GitHub не обновилось: {e}")
         return
     if not changed:
         ui.send("Уже последняя версия: " + selfupdate.version())
         return
-    ui.send(f"⬇️ С GitHub пришло файлов: {len(changed)}. Перезапускаюсь…")
+    ui.send(f"⬇️ С GitHub пришло файлов: {len(changed)}." + (f"\n{note}" if note else "") +
+            "\nПерезапускаюсь… Если новая версия не запустится 3 раза подряд, сторож сам вернёт прежнюю.")
     selfupdate.restart_later()
 
 
@@ -421,22 +495,25 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if p[0] != "a":
         return
     act = p[1]
-    pid = int(p[2]) if len(p) > 2 and p[2].lstrip("-").isdigit() else 0
+    pid = int(p[2]) if len(p) > 2 and p[2].lstrip("-").isdigit() and len(p[2]) < 12 else 0
     if act == "approve":
         await run(lambda: _locked(svc.approve, pid))
     elif act == "regen":
         await run(svc.revise, pid, "Напиши совсем другой вариант на ту же тему: другой крючок и объяснения.")
     elif act == "cancel":
         await run(lambda: _locked(svc.cancel, pid))
-    elif act in ("apply", "rollback", "noapply"):
+    elif act in ("apply", "rollback", "noapply", "rollto"):
         try:
             await q.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
         if act == "apply":
             await run(do_apply)
-        elif act == "rollback":
+        elif act == "rollback":                       # кнопка из старых сообщений — предыдущая версия
             await run(do_rollback)
+        elif act == "rollto":
+            if len(p) > 2 and re.fullmatch(r"[0-9a-f]{7,40}", p[2]):
+                await run(do_rollback, p[2])
         else:
             ui.send("Хорошо, не применяю.")
     elif act in ("later", "noop"):
@@ -514,7 +591,8 @@ MENU = [("help", "Все команды"), ("shorts", "Сценарий по т�
         ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос для одобренных"), ("stop", "Пауза записи"),
         ("queue", "Что в работе и готовое"), ("list", "Идеи в очереди"), ("review", "Вкл/выкл проверку Claude"),
         ("missing", "Чего не хватало заводу"), ("look", "Общий вид роликов"), ("rules", "Правила для всех роликов"), ("autopilot", "Автопилот качества"), ("version", "Версия бота"), ("update", "Обновить с GitHub"),
-        ("rollback", "Откатить обновление"), ("backup", "Резервная копия базы")]
+        ("rollback", "Откатить обновление"), ("backup", "Резервная копия базы"),
+        ("log", "Последние ошибки (журнал)")]
 
 
 def setup_menu():
@@ -536,15 +614,10 @@ async def weekly(ctx: ContextTypes.DEFAULT_TYPE):
     await run(svc.weekly)
 
 
-def main():
+def build_app():
+    """Сервис и все обработчики — как при запуске. Отдельно от main(), чтобы проба обновления (bot/guard.py)
+    проверяла ровно то же самое на копии базы."""
     global svc
-    if not C.TELEGRAM_BOT_TOKEN or not C.TELEGRAM_CHAT_ID:
-        raise SystemExit("Нет TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID в .env")
-    # Telegram отдаёт сообщения только одному получателю — webhook должен быть выключен
-    try:
-        requests.get(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/deleteWebhook", timeout=30)
-    except Exception as e:
-        log.warning("deleteWebhook: %s", e)
     svc = Service(ui)
     app = Application.builder().token(C.TELEGRAM_BOT_TOKEN).build()
     app.add_handler(MessageHandler(filters.VOICE, on_voice))
@@ -556,8 +629,26 @@ def main():
     app.add_handler(CallbackQueryHandler(on_button))
     tz = zoneinfo.ZoneInfo(C.TIMEZONE)
     app.job_queue.run_daily(weekly, time=datetime.time(9, 0, tzinfo=tz), days=(1,))  # понедельник
+    return app
+
+
+def main():
+    if not C.TELEGRAM_BOT_TOKEN or not C.TELEGRAM_CHAT_ID:
+        raise SystemExit("Нет TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID в .env")
+    # Telegram отдаёт сообщения только одному получателю — webhook должен быть выключен
+    try:
+        requests.get(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/deleteWebhook", timeout=30)
+    except Exception as e:
+        log.warning("deleteWebhook: %s", e)
+    app = build_app()
     setup_menu()
-    ui.send(f"🟢 Бот запущен на сервере. /help\n🔖 {selfupdate.version()}")
+    crash = None
+    try:
+        crash = guard.started()           # версия дошла до работы — сторож больше не откатит её сам
+    except Exception as e:
+        log.warning("guard: %s", e)
+    note = f"\n⚠️ Перед этим бот упал: {crash.get('msg', '')}\nПодробно: /лог" if crash else ""
+    ui.send(f"🟢 Бот запущен на сервере. /help\n🔖 {selfupdate.version()}{note}")
     app.run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=False)
 
 
