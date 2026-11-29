@@ -26,6 +26,14 @@ curl -fsSL https://raw.githubusercontent.com/biggalymzhan-netizen/gylym-alemi-fa
   ведёт ещё на шаг назад. Push на GitHub — без токена в командной строке.
 - **Журнал** (`bot/logbuf.py`): `data/logs/bot.log`, ошибки — `data/logs/errors.jsonl` (`/лог`), сборки —
   `data/logs/builds/` (`/лог сборка 12`), `/лог файл` — весь журнал файлом. Ключи везде заменяются на `***`.
+- **Автотесты** (`bot/tests`, `python -m bot.tests`, в боте `/тест`): после пробы `selfupdate.check` гоняет их на
+  той же копии (2–3 минуты); не прошли — обновление не применяется («❌ тест N …», подробно — `/лог тест`).
+  Claude, Telegram, Google, YouTube — заглушки, деньги не тратятся. Состав: компиляция и импорт; запуск и миграции
+  на копии базы; все команды и кнопки `a|…`; сценарист на записанных ответах (`bot/tests/answers.json`); правки
+  (текст фраз и голос сохраняются); мини-сборка 270×480 `jobs/test_all.json` (все шаблоны и действия
+  конструктора, фото, видео, голос, музыка); контролёр; медиатека (JPEG, HEIC, видео); пакет публикации; ключи.
+  Новая команда или кнопка — добавить её в `bot/tests/cases.py` (t3_handlers); новый шаблон или действие
+  конструктора — в `jobs/test_all.json`. Тестовые файлы — `bot/tests/samples` (не `media`: её не берёт .gitignore).
 
 ### Реальные кадры, говорящий Зерек, музыка, публикация (обновление 28.11)
 - **Медиатека** (`bot/media.py`): фото/видео, присланные боту, лежат в `data/media`, Claude описывает каждый кадр
@@ -103,8 +111,10 @@ curl -fsSL https://raw.githubusercontent.com/biggalymzhan-netizen/gylym-alemi-fa
 factory/style.py    — палитра, фон, свечение, субтитры
 factory/objects.py  — библиотека объектов
 factory/scenes.py   — шаблоны сцен и главная сцена
-factory/render.py   — сборка: голос → видео → Telegram
+factory/render.py   — сборка: голос → видео → Telegram (QUALITY=test — 270×480 для автотестов)
 assets/             — Зерек, Ұшқын, шрифт Nunito (OFL)
 jobs/example.json   — пример: «Аспан неге көк?»
+jobs/test_all.json  — мини-сборка автотестов: все шаблоны и действия конструктора
+bot/tests/          — автотесты (runner, worker, cases, build, fake — заглушки, answers.json, samples)
 ```
 

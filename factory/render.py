@@ -3,7 +3,7 @@
 Запуск:  python -m factory.render jobs/example.json
 Переменные окружения:
   TELEGRAM_BOT_TOKEN — токен бота (секрет GitHub)
-  QUALITY            — draft (540x960, быстро) или final (1080x1920)
+  QUALITY            — draft (540x960, быстро), final (1080x1920) или test (270x480, автотесты)
 """
 import json
 import os
@@ -164,12 +164,16 @@ def prepare(job):
 
 
 # ---------- Рендер ----------
+SIZES = {"draft": (540, 960), "final": (1080, 1920), "test": (270, 480)}    # test — мини-сборка автотестов
+FRAME_RATE = {"test": 15}                                                    # остальные — 30 кадров/с
+
+
 def render(job_path, quality):
     from manim import config, tempconfig
-    w, h = (540, 960) if quality == "draft" else (1080, 1920)
+    w, h = SIZES.get(quality, SIZES["final"])
     os.environ["JOB_FILE"] = job_path
     opts = {"pixel_width": w, "pixel_height": h, "frame_width": 9, "frame_height": 16,
-            "frame_rate": 30, "media_dir": f"{BUILD}/media", "output_file": "short",
+            "frame_rate": FRAME_RATE.get(quality, 30), "media_dir": f"{BUILD}/media", "output_file": "short",
             "disable_caching": True, "verbosity": "WARNING", "progress_bar": "none"}
     with tempconfig(opts):
         from factory.scenes import Short

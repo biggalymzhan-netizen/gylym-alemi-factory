@@ -15,6 +15,7 @@ import datetime
 import json
 import logging
 import re
+import threading
 import zoneinfo
 
 import requests
@@ -70,10 +71,12 @@ HELP = """🐆 Ғылым әлемі — команды
 /контроль — вкл/выкл проверку глазами Claude (технические проверки всегда)
 /дорисовать — чего не хватило заводу (пришли этот список Claude в чат — доделает пачкой)
 /копия — прислать резервную копию базы
-/лог — последние ошибки и предупреждения (/лог сборка — журнал сборки видео, /лог файл — весь журнал)
+/лог — последние ошибки и предупреждения (/лог сборка — журнал сборки видео, /лог файл — весь журнал,
+/лог тест — отчёт автотестов)
 
 Обновление бота (можно с телефона):
-перешли боту архив обновления (.zip) от Claude → «✅ Применить»
+перешли боту архив обновления (.zip) от Claude → проверка и автотесты на копии (2–4 минуты) → «✅ Применить»
+/тест — автотесты текущей версии на копии (сценарист, правки, все кнопки, мини-сборка…), бот работает дальше
 /версия — что сейчас стоит
 /откат — вернуть одну из прежних версий (список кнопками)
 /обновить — забрать свежий код с GitHub"""
@@ -262,12 +265,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if arg.startswith(("сборк", "build")):
             m = re.search(r"\d+", arg)
             ui.send(logbuf.build_text(int(m.group()) if m else None))
+        elif arg.startswith(("тест", "test")):
+            ui.send(logbuf.tests_text())
         elif arg in ("файл", "file", "весь", "всё", "все"):
             await run(send_log_file)
         else:
             ui.send(logbuf.errors_text(int(arg) if arg.isdigit() else 30))
     elif cmd in ("/обновить", "/update"):
         await run(do_pull)
+    elif cmd in ("/тест", "/тесты", "/test", "/tests"):
+        await run(do_tests)
     elif cmd in ("/запись", "/rec", "/озвучка"):
         await run(lambda: _locked(svc.start_recording))
     elif cmd in ("/стоп", "/stop"):
@@ -392,7 +399,7 @@ async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 def check_update(name):
-    ui.send(f"🔍 Проверяю обновление «{name}»…")
+    ui.send(f"🔍 Проверяю обновление «{name}» на копии: проба запуска и автотесты (2–4 минуты)…")
     log.info("проверка обновления %s", name)
     try:
         files = selfupdate.check(UPDATE_ZIP)
@@ -403,8 +410,10 @@ def check_update(name):
         return
     db.kv_set("update_name", name)
     probe = selfupdate.last_probe.replace("Проба:", "🧪 Проба запуска на копии базы:") if selfupdate.last_probe else ""
+    tests = getattr(selfupdate, "last_tests", "")
     ui.send(f"✅ Проверка пройдена. Файлов: {len(files)}\n" + "\n".join("• " + x for x in files[:15]) +
             (f"\n{probe} — без ошибок." if probe else "") +
+            (f"\n🧪 {tests} — все прошли." if tests else "") +
             "\n\nПрименить? Бот перезапустится (≈15 секунд).",
             [[("✅ Применить", "a|apply|0"), ("✖️ Не надо", "a|noapply|0")]])
 
@@ -417,7 +426,8 @@ def do_apply():
         ui.send("⏳ Сейчас собирается видео. Нажми «Применить» ещё раз, когда оно придёт.",
                 [[("✅ Применить", "a|apply|0")]])
         return
-    ui.send("⏳ Проверяю ещё раз на копии и применяю (до пары минут)…")
+    ui.send("⏳ Проверяю ещё раз на копии и применяю (" +
+            ("до пары минут" if selfupdate.tested(UPDATE_ZIP) else "2–4 минуты, с автотестами") + ")…")
     try:
         files, push, changed = selfupdate.apply(UPDATE_ZIP, db.kv_get("update_name", ""))
     except Exception as e:
@@ -467,6 +477,22 @@ def do_rollback(target=None):
         return
     ui.send(f"↩️ Вернула версию «{v['name']}» ({v['date']}). {push}\nПерезапускаюсь…")
     selfupdate.restart_later()
+
+
+TESTS_LOCK = threading.Lock()
+
+
+def do_tests():
+    """/тест: автотесты текущей версии на копии кода и базы. Бот всё это время работает как обычно."""
+    if not TESTS_LOCK.acquire(blocking=False):
+        ui.send("🧪 Автотесты уже идут — пришлю итог.")
+        return
+    try:
+        ui.send("🧪 Запускаю автотесты на копии кода и базы (2–4 минуты, бот работает дальше)…")
+        ok, text = selfupdate.run_tests()
+        ui.send(text + ("" if ok else "\nПодробно: /лог тест"))
+    finally:
+        TESTS_LOCK.release()
 
 
 def do_pull():
@@ -592,7 +618,7 @@ MENU = [("help", "Все команды"), ("shorts", "Сценарий по т�
         ("queue", "Что в работе и готовое"), ("list", "Идеи в очереди"), ("review", "Вкл/выкл проверку Claude"),
         ("missing", "Чего не хватало заводу"), ("look", "Общий вид роликов"), ("rules", "Правила для всех роликов"), ("autopilot", "Автопилот качества"), ("version", "Версия бота"), ("update", "Обновить с GitHub"),
         ("rollback", "Откатить обновление"), ("backup", "Резервная копия базы"),
-        ("log", "Последние ошибки (журнал)")]
+        ("log", "Последние ошибки (журнал)"), ("test", "Автотесты бота на копии")]
 
 
 def setup_menu():

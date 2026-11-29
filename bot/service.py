@@ -859,6 +859,9 @@ class Service:
                 log.warning("describe again #%s: %s", i, traceback.format_exc())
                 failed.append(f"#{i}: {str(e)[:200]}")
         ok_ids = [i for i in ids if media.get(i)]
+        if not done and not failed:                  # кадры уже удалены — пустое сообщение Telegram не примет
+            self.ui.send("Этих кадров уже нет в медиатеке. /кадры — список.")
+            return
         mid = self.ui.send((head + "\n" + "\n".join("• " + d for d in done) if done else "") +
                            ("\n⚠️ Не получилось:\n" + "\n".join(failed) if failed else ""),
                            self._batch_for(ok_ids) if done else None)
@@ -1105,7 +1108,7 @@ class Service:
         if not p or p["stage"] not in ("ready", "published"):
             self.ui.send("Публиковать можно готовый финал (после /запись и сборки).")
             return
-        day = day or publish.day_of(pid) or publish.free_days(1)[0]
+        day = day or publish.day_ahead(pid) or publish.free_days(1)[0]
         copy = getattr(self.ui, "copy", None)
         if copy and p.get("video_msg_id"):
             copy(p["video_msg_id"])

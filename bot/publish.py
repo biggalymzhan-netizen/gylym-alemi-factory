@@ -71,6 +71,15 @@ def day_of(pid):
     return None
 
 
+def day_ahead(pid):
+    """День ролика в расписании, если его 18:00 ещё впереди. Прошедший день пакету не годится (бывает, когда
+    «📤 Публикация» нажата под старым видео ещё раз) — тогда пакет предложит ближайший свободный."""
+    d = day_of(pid)
+    if d and datetime.datetime.combine(d, datetime.time(PUB_HOUR), tz()) > now():
+        return d
+    return None
+
+
 def package(p, day):
     """Текст пакета (HTML: значения в <code> копируются одним нажатием)."""
     s = p["script"] or {}

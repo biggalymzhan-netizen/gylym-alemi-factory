@@ -1,0 +1,658 @@
+{
+ "_about": "Мини-сборка автотестов (bot/tests): все шаблоны, все действия конструктора, фото и видео, голос и музыка. Запуск вручную: python -m factory.render jobs/test_all.json",
+ "title": "Автотест завода",
+ "quality": "test",
+ "quiet": true,
+ "chat_id": "",
+ "music": "auto",
+ "media_files": {
+  "1": {
+   "path": "bot/tests/samples/photo.jpg",
+   "kind": "photo"
+  },
+  "2": {
+   "path": "bot/tests/samples/clip.mp4",
+   "kind": "video"
+  }
+ },
+ "scenes": [
+  {
+   "template": "hook",
+   "sub": "Тест: бәрі жұмыс істей ме?",
+   "audio_path": "bot/tests/samples/voice.oga",
+   "params": {
+    "title": "Бәрі жұмыс істей ме?",
+    "emotion": "thinking"
+   }
+  },
+  {
+   "template": "show",
+   "sub": "Күн мен жапырақ.",
+   "dur": 2.0,
+   "transition": "fade",
+   "params": {
+    "objects": [
+     "sun",
+     "icon:leaf"
+    ],
+    "labels": [
+     "күн",
+     "жапырақ"
+    ],
+    "sizes": [
+     "normal",
+     "small"
+    ],
+    "emotion": "happy"
+   }
+  },
+  {
+   "template": "compare",
+   "sub": "Ұзын толқын мен қысқа толқын.",
+   "dur": 2.1,
+   "transition": "cut",
+   "params": {
+    "title": "Салыстыр",
+    "left": {
+     "obj": "wave_long",
+     "label": "ұзын",
+     "size": "small"
+    },
+    "right": {
+     "obj": "wave_short",
+     "label": "қысқа"
+    }
+   }
+  },
+  {
+   "template": "process",
+   "sub": "Мұз еріп су болады, су бу болады.",
+   "dur": 3.0,
+   "params": {
+    "steps": [
+     {
+      "obj": "ice",
+      "label": "мұз"
+     },
+     {
+      "obj": "drop",
+      "label": "су"
+     },
+     {
+      "obj": "cloud",
+      "label": "бу"
+     }
+    ]
+   }
+  },
+  {
+   "template": "sky_scatter",
+   "sub": "Жарық ауада шашырайды.",
+   "dur": 3.1,
+   "transition": "spark",
+   "params": {}
+  },
+  {
+   "template": "reflect",
+   "sub": "Мұздан жарық өтеді, ал қар шашыратады.",
+   "dur": 4.8,
+   "params": {
+    "left": {
+     "obj": "ice",
+     "mode": "pass",
+     "label": "мөлдір"
+    },
+    "right": {
+     "obj": "snowflake",
+     "mode": "scatter",
+     "label": "ақ"
+    }
+   }
+  },
+  {
+   "template": "reflect",
+   "sub": "Бұлттағы тамшылар жарықты шашыратады.",
+   "dur": 4.9,
+   "params": {
+    "obj": "cloud",
+    "mode": "scatter",
+    "inside": "drop",
+    "label": "бұлт",
+    "size": "normal"
+   }
+  },
+  {
+   "template": "color_mix",
+   "sub": "Барлық түс қосылып, ақ болады.",
+   "dur": 3.0,
+   "params": {
+    "label": "ақ"
+   }
+  },
+  {
+   "template": "magnify",
+   "sub": "Бұлтта тамшы өте көп.",
+   "dur": 3.8,
+   "params": {
+    "obj": "cloud",
+    "inside": "drop",
+    "label": "тамшы",
+    "emotion": "surprised"
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Күн сәулесі бұлтқа тиеді, жаңбыр жерге жауады, өсімдік өседі.",
+   "dur": 7.6,
+   "params": {
+    "backdrop": "ground",
+    "zerek": {
+     "emotion": "happy",
+     "pos": "corner"
+    },
+    "items": [
+     {
+      "id": "s",
+      "obj": "sun",
+      "size": "small",
+      "pos": "top-left",
+      "how": "grow",
+      "motion": "spin"
+     },
+     {
+      "id": "c",
+      "obj": "cloud",
+      "size": "big",
+      "pos": [
+       0.62,
+       0.62
+      ],
+      "contains": "drop",
+      "label": "бұлт",
+      "label_pos": "above",
+      "how": "fade",
+      "motion": "drift"
+     },
+     {
+      "id": "r",
+      "obj": "drop",
+      "count": 5,
+      "size": "tiny",
+      "pos": "inside:c",
+      "motion": "fall",
+      "appear": "жаңбыр"
+     },
+     {
+      "id": "p",
+      "obj": "plant",
+      "size": "small",
+      "pos": "bottom-right",
+      "how": "fly-up",
+      "motion": "wobble",
+      "appear": "жерге"
+     },
+     {
+      "id": "l",
+      "ray": [
+       "s",
+       "c"
+      ],
+      "mode": "plain",
+      "appear": "сәулесі"
+     },
+     {
+      "id": "a",
+      "arrow": [
+       "c",
+       "p"
+      ],
+      "label": "су",
+      "curved": true,
+      "appear": "жауады"
+     }
+    ],
+    "actions": [
+     {
+      "at": "тиеді",
+      "do": "highlight",
+      "id": "c",
+      "dur": 0.4
+     },
+     {
+      "at": "55%",
+      "do": "magnify",
+      "id": "c"
+     },
+     {
+      "at": "өседі",
+      "do": "emotion",
+      "value": "aha"
+     },
+     {
+      "at": "93%",
+      "do": "say",
+      "text": "Ойпырмай!"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Су суыса, мұзға айналады. Мұз өзгереді, айналады, жылжиды. Дұрыс!",
+   "dur": 7.6,
+   "params": {
+    "backdrop": "day",
+    "zerek": {
+     "emotion": "thinking",
+     "pos": "left",
+     "size": "small"
+    },
+    "items": [
+     {
+      "id": "w",
+      "obj": "drop",
+      "size": "normal",
+      "pos": "center",
+      "label": "су",
+      "label_pos": "right",
+      "how": "pop"
+     },
+     {
+      "id": "th",
+      "obj": "thermometer",
+      "size": "small",
+      "pos": "top-right",
+      "how": "fly-left",
+      "motion": "pulse"
+     },
+     {
+      "id": "n",
+      "text": "0°C",
+      "style": "big",
+      "pos": "top-left",
+      "how": "fly-right"
+     },
+     {
+      "id": "k",
+      "obj": "snowflake",
+      "count": 3,
+      "size": "tiny",
+      "pos": "bottom-right"
+     }
+    ],
+    "actions": [
+     {
+      "at": "мұзға",
+      "do": "replace",
+      "id": "w",
+      "with": "ice"
+     },
+     {
+      "at": "22%",
+      "do": "label",
+      "id": "w",
+      "text": "мұз",
+      "dur": 0.3
+     },
+     {
+      "at": "29%",
+      "do": "color",
+      "id": "w",
+      "value": "glow",
+      "dur": 0.3
+     },
+     {
+      "at": "35%",
+      "do": "grow",
+      "id": "w",
+      "k": 1.3,
+      "dur": 0.3
+     },
+     {
+      "at": "41%",
+      "do": "shrink",
+      "id": "w",
+      "size": "small",
+      "dur": 0.3
+     },
+     {
+      "at": "47%",
+      "do": "scale",
+      "id": "w",
+      "k": 1.2,
+      "dur": 0.3
+     },
+     {
+      "at": "55%",
+      "do": "spin",
+      "id": "w",
+      "turns": 1
+     },
+     {
+      "at": "66%",
+      "do": "shake",
+      "id": "th"
+     },
+     {
+      "at": "жылжиды",
+      "do": "move",
+      "id": "w",
+      "to": "bottom-left",
+      "dur": 0.5
+     },
+     {
+      "at": "дұрыс",
+      "do": "check",
+      "id": "w",
+      "dur": 0.3
+     },
+     {
+      "at": "93%",
+      "do": "cross",
+      "id": "n",
+      "dur": 0.3
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Алма бес бөлікке бөлінеді, сосын қайта жиналады.",
+   "dur": 7.6,
+   "params": {
+    "backdrop": "sea",
+    "zerek": "surprised",
+    "items": [
+     {
+      "id": "a",
+      "obj": "icon:apple",
+      "size": "normal",
+      "pos": "center",
+      "how": "draw",
+      "motion": "none"
+     },
+     {
+      "id": "b",
+      "obj": "star",
+      "count": 5,
+      "spread": "ring",
+      "size": "tiny",
+      "pos": "top",
+      "motion": "blink",
+      "how": "fly-down"
+     },
+     {
+      "id": "f",
+      "obj": "icon:fish",
+      "size": "small",
+      "pos": "near:a",
+      "motion": "orbit:a",
+      "how": "fall"
+     },
+     {
+      "id": "t",
+      "text": "5 бөлік",
+      "style": "card",
+      "pos": "bottom",
+      "appear": "4с"
+     }
+    ],
+    "actions": [
+     {
+      "at": "8%",
+      "do": "show",
+      "id": "t",
+      "dur": 0.3
+     },
+     {
+      "at": "бөлінеді",
+      "do": "split",
+      "id": "a",
+      "count": 5
+     },
+     {
+      "at": "3с",
+      "do": "gather",
+      "id": "a"
+     },
+     {
+      "at": "4.2с",
+      "do": "pulse",
+      "id": "a",
+      "dur": 0.3
+     },
+     {
+      "at": "4.6с",
+      "do": "flash",
+      "id": "b"
+     },
+     {
+      "at": "5.6с",
+      "do": "zoom",
+      "id": "a",
+      "k": 1.4
+     },
+     {
+      "at": "6.4с",
+      "do": "zoom-out"
+     },
+     {
+      "at": "7.2с",
+      "do": "hide",
+      "id": "b",
+      "dur": 0.3
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Жер, Ай, жұлдыздар және магнит.",
+   "dur": 7.4,
+   "params": {
+    "backdrop": "horizon",
+    "zerek": {
+     "emotion": "happy",
+     "pos": "center",
+     "size": "normal"
+    },
+    "items": [
+     {
+      "id": "x1",
+      "obj": "snowflake",
+      "count": 3,
+      "spread": "row",
+      "size": "tiny",
+      "pos": "top",
+      "motion": "float"
+     },
+     {
+      "id": "x2",
+      "obj": "atom",
+      "count": 2,
+      "spread": "column",
+      "size": "tiny",
+      "pos": "left",
+      "motion": "auto"
+     },
+     {
+      "id": "x3",
+      "obj": "drop",
+      "count": 4,
+      "spread": "fill",
+      "size": "tiny",
+      "pos": "right",
+      "motion": "rise"
+     },
+     {
+      "id": "x4",
+      "obj": "star",
+      "count": 4,
+      "spread": "scatter",
+      "size": "tiny",
+      "pos": "center",
+      "motion": "shake"
+     },
+     {
+      "id": "x6",
+      "obj": "earth",
+      "size": "small",
+      "pos": "bottom-left",
+      "label": "Жер",
+      "label_pos": "left"
+     },
+     {
+      "id": "x5",
+      "obj": "magnet",
+      "size": "tiny",
+      "pos": "above:x6",
+      "appear": "магнит"
+     },
+     {
+      "id": "lb",
+      "text": "тест",
+      "style": "label",
+      "color": "warm",
+      "pos": "bottom-right"
+     },
+     {
+      "id": "ar",
+      "arrow": [
+       "x6",
+       "x4"
+      ],
+      "color": "coral",
+      "appear": "жұлдыздар"
+     },
+     {
+      "id": "rp",
+      "ray": [
+       "sun",
+       "x5"
+      ],
+      "mode": "pass",
+      "appear": "3.4с"
+     },
+     {
+      "id": "rs",
+      "ray": [
+       "x6",
+       "x2"
+      ],
+      "mode": "scatter",
+      "appear": "5.5с"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Мына тауды қара, күн жарқырап тұр.",
+   "dur": 2.2,
+   "media": {
+    "id": 1,
+    "move": "zoom-in",
+    "focus": [
+     0.7,
+     0.3
+    ]
+   },
+   "params": {
+    "zerek": {
+     "emotion": "aha",
+     "pos": "corner"
+    },
+    "items": [
+     {
+      "id": "t",
+      "text": "Тау",
+      "style": "title",
+      "pos": "top"
+     },
+     {
+      "id": "m",
+      "mark": "bg",
+      "at": [
+       0.7,
+       0.27
+      ],
+      "label": "күн",
+      "appear": "30%"
+     }
+    ]
+   }
+  },
+  {
+   "template": "fact",
+   "sub": "Ойпырмай, бейне де бар!",
+   "audio_path": "bot/tests/samples/voice.oga",
+   "media": {
+    "id": 2,
+    "move": "auto",
+    "from": 0.3
+   },
+   "params": {
+    "exclaim": "Ойпырмай!",
+    "text": "Бейне де бар!",
+    "emotion": "surprised"
+   }
+  },
+  {
+   "template": "scene",
+   "sub": "Фото мен бейне қатар тұр.",
+   "dur": 2.6,
+   "params": {
+    "backdrop": "space",
+    "zerek": {
+     "emotion": "laugh",
+     "pos": "right",
+     "size": "big"
+    },
+    "items": [
+     {
+      "id": "f",
+      "media": 1,
+      "size": "small",
+      "tilt": -4,
+      "label": "фото",
+      "move": "pan-left"
+     },
+     {
+      "id": "v",
+      "media": 2,
+      "size": "small",
+      "pos": "right-of:f",
+      "move": "none"
+     },
+     {
+      "id": "m",
+      "mark": "f",
+      "at": [
+       0.7,
+       0.27
+      ],
+      "label": "күн",
+      "appear": "40%"
+     },
+     {
+      "id": "a",
+      "arrow": [
+       "f",
+       "v"
+      ],
+      "appear": "бейне"
+     }
+    ]
+   }
+  },
+  {
+   "template": "outro",
+   "sub": "Келесі сұрақта кездесеміз!",
+   "dur": 1.6,
+   "params": {
+    "text": "Жазыл!",
+    "emotion": "aha"
+   }
+  }
+ ]
+}

@@ -5,19 +5,23 @@
   2. Бот проверяет архив на копии кода: файлы только из разрешённых папок; если менялся список библиотек —
      ставит их и проверяет, что pip справился; код компилируется и импортируется; и ПРОБА ЗАПУСКА — новая версия
      на копии базы создаёт сервис и все обработчики и отвечает на безопасные команды и кнопки через поддельный
-     Telegram (bot/guard.py, без ключей и сети). Не прошло — «не применено», бот работает как раньше.
+     Telegram (bot/guard.py, без ключей и сети); и АВТОТЕСТЫ (bot/tests, 2–3 минуты): сценарист на записанных
+     ответах, правки, все команды и кнопки, мини-сборка со всеми шаблонами, медиатека, публикация, ключи.
+     Не прошло — «не применено», бот работает как раньше.
   3. По кнопке «Применить»: проверка ещё раз, копирует файлы, сохраняет версию в git (и отправляет на GitHub,
      если в .env есть GITHUB_TOKEN; токен не попадает в командную строку) и перезапускается.
      Сторож (bot/guard.py) следит за запуском: 3 неудачных старта подряд → сам возвращает прежнюю версию.
   /откат — список прежних версий (кнопкой выбрать нужную), /обновить — забрать свежий код с GitHub,
-  /версия — что сейчас стоит.
+  /версия — что сейчас стоит, /тест — автотесты текущей версии на копии.
 """
+import hashlib
 import os
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 from . import config as C, guard, logbuf
@@ -29,6 +33,9 @@ SECRET_HINTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "A
 PROBE_TOKEN = "123456789:PROBE-not-a-real-token-000000000000"
 PROBE_CHAT = "777000"
 last_probe = ""          # итог последней пробы — для сообщения «✅ Проверка пройдена»
+last_tests = ""          # итог последних автотестов — туда же
+TESTS_TIMEOUT = 540      # автотесты с мини-сборкой: обычно 2–3 минуты
+_tested = set()          # (архив, версия), уже прошедшие автотесты: «Применить» их не повторяет
 
 
 def _git(*args, check=True):
@@ -124,9 +131,63 @@ COMPILE = ("import compileall,sys; ok=compileall.compile_dir('bot',quiet=1) and 
            "compileall.compile_dir('factory',quiet=1); sys.exit(0 if ok else 1)")
 
 
-def check(zip_path):
-    """Проверить архив на копии проекта. Возвращает список файлов. Ошибка — исключение с понятным текстом."""
-    global last_probe
+def _key(zip_path):
+    try:
+        with open(zip_path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+    return digest, guard.head()[0]
+
+
+def _run_tests(cwd, env):
+    """python -m bot.tests → (прошли ли, полный отчёт). Отчёт сохраняется для /лог тест."""
+    t0 = time.time()
+    try:
+        r = subprocess.run([sys.executable, "-m", "bot.tests"], cwd=cwd, env=env, capture_output=True, text=True,
+                           timeout=TESTS_TIMEOUT)
+        out, ok = (r.stdout or "") + ("\n--- stderr ---\n" + r.stderr[-20000:] if (r.stderr or "").strip() else ""), \
+            r.returncode == 0
+    except subprocess.TimeoutExpired as e:
+        dec = (e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else e.stdout) or ""
+        out, ok = dec + f"\nАвтотесты не уложились в {TESTS_TIMEOUT // 60} мин ({time.time() - t0:.0f} с).", False
+    logbuf.save_tests(out)
+    return ok, out
+
+
+def tests_summary(out):
+    """Короткий итог для чата: строка «Автотесты: …» и непрошедшие тесты (без подробностей)."""
+    head = out.split("--- подробности ---")[0].split("--- stderr ---")[0]
+    lines = [x for x in head.strip().splitlines() if x.strip()]
+    top = next((x for x in lines if x.startswith("Автотесты:")), "")
+    bad = [x[:400] for x in lines if x.startswith("❌")]
+    if not top:                                     # отчёта нет совсем — что-то упало раньше
+        return logbuf.mask("Автотесты не дали отчёта: " + " | ".join(lines[-3:]))[:900]
+    return logbuf.mask("\n".join([top] + bad[:6]))
+
+
+def _tests(tmp, env):
+    """Автотесты (bot/tests) на той же копии. Возвращает строку итога; не прошли — ValueError с причинами."""
+    if not os.path.exists(os.path.join(tmp, "bot", "tests", "__main__.py")):
+        return ""
+    ok, out = _run_tests(tmp, dict(env, GYLYM_TEST_SANDBOX="1", GYLYM_CHECKED="1"))
+    if not ok:
+        raise ValueError(tests_summary(out) + "\nПодробно: /лог тест")
+    return tests_summary(out)
+
+
+def run_tests():
+    """/тест: автотесты текущей версии на копии кода и базы (бот работает дальше). → (прошли ли, итог)."""
+    ok, out = _run_tests(C.ROOT, dict(os.environ))
+    head = out.split("--- подробности ---")[0].split("--- stderr ---")[0].strip()
+    return ok, logbuf.mask(head[-3000:] if head else tests_summary(out))
+
+
+def check(zip_path, tests=True):
+    """Проверить архив на копии проекта. Возвращает список файлов. Ошибка — исключение с понятным текстом.
+    tests=False — без автотестов (их уже прошёл этот же архив на этой же версии)."""
+    global last_probe, last_tests
+    key = _key(zip_path)
     with zipfile.ZipFile(zip_path) as z:
         files = _members(z)
         tmp = tempfile.mkdtemp(prefix="gylym-check-")
@@ -153,6 +214,11 @@ def check(zip_path):
             out = _step(["-m", "bot.guard", "probe"], tmp, env, 300,
                         "Проба запуска не прошла (новая версия на копии базы)", report=True)
             last_probe = next((x for x in out.splitlines() if x.startswith("Проба:")), "")
+            last_tests = ""
+            if tests:
+                last_tests = _tests(tmp, env)
+                if key:
+                    _tested.add(key)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return [rel for _, rel in files]
@@ -166,8 +232,13 @@ def _sync_github():
         pass
 
 
+def tested(zip_path):
+    """Этот архив на этой версии уже прошёл автотесты (при получении) — повторять при «Применить» не нужно."""
+    return _key(zip_path) in _tested
+
+
 def apply(zip_path, note=""):
-    files = check(zip_path)
+    files = check(zip_path, tests=not tested(zip_path))
     _sync_github()
     guard.remember_good()                 # текущая версия работает (она принимает обновление) — для автоотката
     with zipfile.ZipFile(zip_path) as z:

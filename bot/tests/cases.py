@@ -1,0 +1,895 @@
+"""Автотесты 2–5 и 8–10: бот целиком на заглушках (группы real и main, их запускает worker.py).
+
+Каждый тест — функция (t, E): t.bad("что не так") — замечание, t.note("…") — что проверено.
+E — окружение: заглушки (E.net), модули бота, сервис и приложение Telegram, собранные как при запуске.
+"""
+import asyncio
+import copy
+import datetime
+import html.parser
+import itertools
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+from . import fake
+
+LIBS = ("telegram", "httpx", "httpcore", "PIL", "urllib3", "asyncio", "apscheduler", "matplotlib", "numexpr")
+
+
+def exc_line():
+    lines = traceback.format_exc().strip().splitlines()
+    where = next((x.strip() for x in reversed(lines) if x.strip().startswith('File "') and
+                  ("/bot/" in x or "/factory/" in x)), "")
+    return (lines[-1] if lines else "?") + (f" ({where.split('/')[-1]})" if where else "")
+
+
+class LogCatch(logging.Handler):
+    """Предупреждения и ошибки бота (без библиотек) — тест их видит."""
+
+    def __init__(self):
+        super().__init__(logging.WARNING)
+        self.records = []
+
+    def emit(self, rec):
+        if rec.name.split(".")[0] not in LIBS:
+            self.records.append(rec)
+
+    @staticmethod
+    def text(rec):
+        extra = ""
+        if rec.exc_info and rec.exc_info[0]:
+            extra = " — " + "".join(traceback.format_exception_only(*rec.exc_info[:2])).strip()[-200:]
+        return f"{rec.levelname} {rec.name}: {rec.getMessage()[:240]}{extra}"
+
+
+class Env:
+    """Бот на заглушках: сеть — fake.Net, Telegram-приложение и сервис — как при запуске (без своих потоков)."""
+
+    def __init__(self):
+        self.net = fake.Net()
+        fake.install(self.net)
+        fake.guard_files(os.getcwd(), os.environ.get("DATA_DIR"))
+        self.catch = LogCatch()
+        logging.getLogger().addHandler(self.catch)
+        from bot import agent, config as C, db, logbuf, main as M, media, publish, review, selfupdate, sheets
+        from factory import look as LOOK
+        self.agent, self.C, self.db, self.logbuf, self.M = agent, C, db, logbuf, M
+        self.media, self.publish, self.review, self.selfupdate, self.sheets, self.LOOK = \
+            media, publish, review, selfupdate, sheets, LOOK
+        sheets._ws = self.net.sheet
+        real_start = threading.Thread.start
+        threading.Thread.start = lambda self_: None          # сервис без своих потоков (сборка, медиатека)
+        try:
+            self.app = M.build_app()
+        finally:
+            threading.Thread.start = real_start
+        self.svc = M.svc
+        self.seq = itertools.count(1)
+        self.chat = int(C.TELEGRAM_CHAT_ID or 777000)
+        import types
+        self.ctx = types.SimpleNamespace(bot=self.app.bot, application=self.app, bot_data={}, chat_data={},
+                                        user_data={})
+
+    # ---------- данные ----------
+    def mk(self, stage, voiced=False, part=False, video=False, script=None, topic="Тест"):
+        """Ролик на нужном этапе (сценарий — записанный ответ Claude)."""
+        s = copy.deepcopy(script or fake.ANSWERS["script"])
+        n = len(s["scenes"])
+        row = self.sheets.add_idea(topic, status="Сценарий")
+        pid = self.db.create(topic, row)
+        voices = ([{"file_id": f"voice-{pid}-{i}", "duration": 3} for i in range(n)] if voiced else
+                  [{"file_id": f"voice-{pid}-0", "duration": 3}] + [None] * (n - 1) if part else [])
+        msgs = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»"},
+                {"role": "assistant", "content": json.dumps(s, ensure_ascii=False)}]
+        kw = dict(stage=stage, script=s, messages=msgs, voices=voices, review_msg_id=next(self.net.ids),
+                  preview_msg_id=next(self.net.ids))
+        if video:
+            path = os.path.join(self.C.VIDEOS_DIR, f"{pid}.mp4")
+            shutil.copy(os.path.join(fake.MEDIA, "clip.mp4"), path)
+            kw.update(video=path, video_msg_id=next(self.net.ids))
+        self.db.update(pid, **kw)
+        return pid
+
+    def drain_renders(self):
+        q = self.svc.renders
+        out = []
+        while not q.empty():
+            out.append(q.get_nowait())
+            q.task_done()
+        self.svc.queued.clear()
+        return out
+
+    def drain_media(self):
+        """Очередь медиатеки — сразу, без фонового потока (как его цикл, но синхронно)."""
+        q = self.svc.media_q
+        while not q.empty():
+            item = q.get_nowait()
+            try:
+                self.svc._media_one(*item)
+            finally:
+                q.task_done()
+        self.svc._flush_media()
+
+    # ---------- сообщения Telegram ----------
+    def msg(self, **extra):
+        d = {"message_id": next(self.seq), "date": int(time.time()), "chat": {"id": self.chat, "type": "private"},
+             "from": {"id": self.chat, "is_bot": False, "first_name": "Тест"}}
+        reply = extra.pop("reply", None)
+        if reply:
+            d["reply_to_message"] = {"message_id": reply, "date": int(time.time()),
+                                     "chat": {"id": self.chat, "type": "private"}, "text": "…",
+                                     "from": {"id": 1, "is_bot": True, "first_name": "bot"}}
+        d.update(extra)
+        return d
+
+    def upd(self, kind, payload):
+        from telegram import Update
+        return Update.de_json({"update_id": next(self.seq), kind: payload}, self.app.bot)
+
+    def text(self, s, reply=None):
+        return self.upd("message", self.msg(text=s, reply=reply))
+
+    def button(self, data):
+        return self.upd("callback_query", {"id": str(next(self.seq)), "chat_instance": "t", "data": data,
+                                           "from": {"id": self.chat, "is_bot": False, "first_name": "Тест"},
+                                           "message": self.msg(text="…")})
+
+    async def settle(self, limit=90):
+        end = time.time() + limit
+        while self.M.JOBS and time.time() < end:
+            await asyncio.sleep(0.02)
+        return not self.M.JOBS
+
+    async def call(self, t, label, fn, u, expect=None, quiet=False, media=False, allow_warn=False):
+        """Обработчик бота на одно сообщение/кнопку. Должен ответить без ошибок (и с expect в ответе)."""
+        k_tg, k_log = len(self.net.tg), len(self.catch.records)
+        try:
+            await asyncio.wait_for(fn(u, self.ctx), 30)
+            if not await self.settle():
+                t.bad(f"{label}: не закончилась за 1,5 минуты")
+            if media:
+                self.drain_media()
+        except Exception:
+            t.bad(f"{label}: {exc_line()}")
+            return []
+        sent = self.net.sent(k_tg)
+        texts = [x["text"] for x in sent]
+        if not sent and not quiet:
+            t.bad(f"{label}: бот ничего не ответил")
+        for x in texts:
+            if x.startswith("⚠️ Ошибка") or "Traceback" in x or "агент не справился" in x or "не принял" in x:
+                t.bad(f"{label}: {x[:220]}")
+        if expect and not any(expect in x for x in texts):
+            t.bad(f"{label}: в ответе нет «{expect}» (ответ: «{(texts or [''])[-1][:120]}»)")
+        for rec in self.catch.records[k_log:]:
+            if not allow_warn or rec.levelno >= logging.ERROR:
+                t.bad(f"{label}: в журнале {LogCatch.text(rec)}")
+        return sent
+
+
+# ================= 2. запуск и миграции на копии базы =================
+def t2_real(t, E):
+    db, media, agent, publish = E.db, E.media, E.agent, E.publish
+    with db.conn() as c:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(projects)")}
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        kv = c.execute("SELECT k, v FROM kv").fetchall()
+        n_all = c.execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+    t.need({"preview_msg_id", "video_msg_id"} <= cols, "после миграции в projects нет новых столбцов")
+    t.need({"projects", "kv", "media"} <= tables, f"не все таблицы: {sorted(tables)}")
+    bad_kv = []
+    for k, v in kv:
+        try:
+            json.loads(v)
+        except Exception:
+            bad_kv.append(k)
+    t.need(not bad_kv, f"kv не читается: {bad_kv[:5]}")
+    stages = ("writing", "review", "approved", "voiced", "rendering", "ready", "published", "cancelled")
+    projects = db.list_stage(*stages)
+    t.need(len(projects) == n_all, f"неизвестные этапы роликов: прочитано {len(projects)} из {n_all}")
+    for p in projects:                       # прочитать — все; разобрать как в работе — только живые ролики
+        try:
+            if p["script"] and p["stage"] in ("review", "approved", "voiced", "rendering", "ready"):
+                agent.format_script(p["script"], p["id"])
+                if p["stage"] != "review":
+                    E.svc._missing(p)
+                    E.svc._job(p, preview=True)
+            publish.day_of(p["id"])
+        except Exception:
+            t.bad(f"ролик #{p['id']} ({p['stage']}) не читается новым кодом: {exc_line()}")
+    items = media.recent(100000)
+    for m in items:
+        try:
+            media.short(m)
+            media.for_agent(m)
+        except Exception:
+            t.bad(f"кадр #{m['id']} не читается новым кодом: {exc_line()}")
+    try:
+        k = len(E.net.tg)
+        E.svc.queue_summary()
+        publish.schedule_text()
+        agent.system()
+        agent.good_examples()
+        media.catalog()
+        look = E.LOOK.load()
+        t.need(set(E.LOOK.SPEC) <= set(look), "look.json: не все настройки")
+        t.need(len(E.net.tg) > k, "/очередь ничего не ответила")
+    except Exception:
+        t.bad("сводки по копии базы: " + exc_line())
+    t.note(f"{n_all} роликов, {len(items)} кадров, {len(kv)} ключей")
+    if os.environ.get("GYLYM_CHECKED") != "1":           # проверка обновления пробу уже сделала
+        r = subprocess.run([sys.executable, "-m", "bot.guard", "probe"], capture_output=True, text=True,
+                           timeout=240, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        line = next((x for x in (r.stdout or "").splitlines() if x.startswith("Проба:")), "")
+        if r.returncode != 0:
+            t.bad("проба запуска: " + " | ".join(x for x in (r.stdout or r.stderr or "").splitlines()[-4:]))
+        elif line:
+            t.note(line.replace("Проба: ", "проба: "))
+    for rec in E.catch.records:
+        if rec.levelno >= logging.ERROR:
+            t.bad("в журнале " + LogCatch.text(rec))
+
+
+# ================= 3. все команды и кнопки =================
+def _routes(t, E):
+    """Какой обработчик получает какое сообщение (как в build_app)."""
+    M = E.M
+    samples = [
+        ("текст", "on_text", E.msg(text="привет")),
+        ("голосовое", "on_voice", E.msg(voice={"file_id": "v", "file_unique_id": "v", "duration": 2})),
+        ("аудио", "on_audio", E.msg(audio={"file_id": "a", "file_unique_id": "a", "duration": 60})),
+        ("фото", "on_photo", E.msg(photo=[{"file_id": "p", "file_unique_id": "p", "width": 10, "height": 10}])),
+        ("видео", "on_video", E.msg(video={"file_id": "c", "file_unique_id": "c", "width": 10, "height": 10,
+                                           "duration": 2})),
+        ("кружок", "on_video", E.msg(video_note={"file_id": "n", "file_unique_id": "n", "length": 10,
+                                                 "duration": 2})),
+        ("файл", "on_document", E.msg(document={"file_id": "d", "file_unique_id": "d", "file_name": "a.zip"})),
+    ]
+    handlers = E.app.handlers.get(0, [])
+    for name, want, m in samples:
+        u = E.upd("message", m)
+        got = next((h.callback.__name__ for h in handlers if h.check_update(u)), None)
+        t.need(got == want, f"{name} попадает в {got}, а должно в {want}")
+    u = E.button("a|later|0")
+    got = next((h.callback.__name__ for h in handlers if h.check_update(u)), None)
+    t.need(got == "on_button", f"кнопка попадает в {got}")
+
+
+def _stub_update(E, log):
+    """Обновление/откат/GitHub/автотесты — заглушки: тест проверяет ответы бота, а не git."""
+    su = E.selfupdate
+    v = [{"sha": "a" * 40, "name": "Тестовая версия 1", "date": "28.11 10:00"},
+         {"sha": "b" * 40, "name": "Тестовая версия 2", "date": "27.11 09:00"}]
+    su.check = lambda path, *a, **k: log.append("check") or ["bot/main.py", "bot/tests/cases.py"]
+    su.apply = lambda path, note="": log.append("apply") or (["bot/main.py"], "☁️ Отправлено на GitHub.", True)
+    su.rollback = lambda target=None: log.append("rollback") or (v[0], "☁️ Откат отправлен на GitHub.", True)
+    su.pull = lambda: log.append("pull") or (None, "")
+    su.versions = lambda n=8: v
+    su.version = lambda: "abc1234 · 29.11 10:00 · тест"
+    su.restart_later = lambda delay=2.0: log.append("restart")
+    if hasattr(su, "run_tests"):
+        su.run_tests = lambda: (log.append("tests") or True, "🧪 Автотесты: 10 из 10 за 2 мин 10 с\nАВТОТЕСТЫ ПРОЙДЕНЫ")
+
+
+async def t3_handlers(t, E):
+    M, svc, db, net, media = E.M, E.svc, E.db, E.net, E.media
+    _routes(t, E)
+    import re
+    for name, desc in M.MENU:                 # меню «/»: Telegram примет только латиницу и описание до 256
+        t.need(re.fullmatch(r"[a-z0-9_]{1,32}", name) and 0 < len(desc) <= 256, f"меню: «{name}» Telegram не примет")
+    t.need(len(M.MENU) <= 100 and len({n for n, _ in M.MENU}) == len(M.MENU), "меню: повторы или больше 100 команд")
+    log = []
+    _stub_update(E, log)
+    for fid, name in (("photo1", "photo.jpg"), ("heic1", "photo.heic"), ("clip1", "clip.mp4"),
+                      ("voice1", "voice.oga")):
+        net.add_file(fid, os.path.join(fake.MEDIA, name))
+    music = media.music_path(media.music_list()[0][0]) if media.music_list()[0] else None
+    if music:
+        net.add_file("music1", music)
+    n_calls = 0
+
+    async def c(label, fn, u, expect=None, **kw):
+        nonlocal n_calls
+        n_calls += 1
+        return await E.call(t, label, fn, u, expect, **kw)
+
+    async def cmd(text, expect=None, reply=None, **kw):
+        return await c(text, M.on_text, E.text(text, reply), expect, **kw)
+
+    async def btn(data, expect=None, **kw):
+        return await c(f"кнопка {data}", M.on_button, E.button(data), expect, **kw)
+
+    # ---- команды без Claude ----
+    for s, exp in [("/start", "/shorts"), ("/help", "/shorts"), ("/помощь", "/shorts"), ("/help@gylym_bot", "/shorts"),
+                   ("/shorts", "Напиши тему"), ("/правило", "Напиши правило"),
+                   ("/правило капли рисуй маленькими", "📌 Запомнил"), ("/rule Зерек всегда в тюбетейке", "📌"),
+                   ("/правила", "1. капли"), ("/rules", "📌"), ("/правило удалить 2", "🗑"),
+                   ("/правило удалить х", "Пример"), ("/правило удалить 9", "Нет правила"),
+                   ("/вид", "🎨 Общий вид"), ("/look", "🎨"), ("/вид сброс", "по умолчанию"),
+                   ("/ютуб", "📮"), ("/youtube", "📮"), ("/памятка", "📸"), ("/memo", "📸"),
+                   ("/модель", "🧠"), ("/model fable", "claude-fable"), ("/модель xyz", "Модели:"),
+                   ("/модель сброс", "🧠"), ("/автопилот", "🤖"), ("/autopilot 3", "до 3"),
+                   ("/автопилот x", "🤖"), ("/автопилот 2", "до 2"), ("/контроль", "🔍"), ("/review", "🔍"),
+                   ("/дорисовать", "🎨"), ("/missing", "🎨"), ("/версия", "🔖"), ("/version", "🔖"),
+                   ("/откат", "↩️ К какой версии"), ("/rollback", "↩️"), ("/лог", "📋"), ("/log 5", "📋"),
+                   ("/логи", "📋"), ("/logs", "📋"), ("/лог сборка", "🏭"), ("/лог сборка 12", "🏭"),
+                   ("/лог тест", "🧪"), ("/обновить", "Уже последняя версия"), ("/update", "Уже последняя"),
+                   ("/стоп", "⏸"), ("/stop", "⏸"), ("/отмена", "⏸"), ("/неизвестная", "Не знаю такую команду")]:
+        await cmd(s, exp)
+    await cmd("/лог файл", quiet=True)
+    t.need(any(x["m"] == "sendDocument" for x in net.tg[-3:]), "/лог файл: журнал не пришёл файлом")
+    await cmd("/backup", quiet=True)
+    await cmd("/копия", quiet=True)
+    t.need(sum(x["m"] == "sendDocument" for x in net.tg[-4:]) >= 1, "/копия: база не пришла файлом")
+    if hasattr(E.selfupdate, "run_tests"):
+        await cmd("/тест", "🧪")
+        await cmd("/test", "АВТОТЕСТЫ ПРОЙДЕНЫ")
+
+    # ---- трекер и Claude (записанные ответы) ----
+    p_review = E.mk("review")
+    p_appr = E.mk("approved")
+    p_part = E.mk("approved", part=True)
+    p_voiced = E.mk("voiced", voiced=True)
+    p_ready = E.mk("ready", voiced=True, video=True)
+    p_ready2 = E.mk("ready", voiced=True, video=True)
+    E.drain_renders()
+    for s, exp in [("/shorts Неге қар ақ?", "🎬 #"), ("/шортс Неге аспан көк?", "🎬 #"),
+                   ("/пакет 2", "📦 Готово сценариев: 2"), ("/batch 1", "📦"), ("/план 5", "🗓 Добавил в трекер"),
+                   ("/plan 3", "🗓"), ("/список", "💡 Идеи"), ("/list", "💡"), ("/статус", "🔧 В работе"),
+                   ("/status", "🔧"), ("/очередь", "✍️ Ждут одобрения"), ("/queue", "📦 Готовые"),
+                   ("/видео", "🏭"), ("/video", "🎙"), ("/вид субтитры крупнее", "🎨 Готово"),
+                   ("/вид сброс", "по умолчанию"), ("/расписание", "🗓 Публикации"), ("/schedule", "🗓"),
+                   ("/расписание с 10.12", "🗓 Новые ролики"), ("/расписание сброс", "🗓 Ставлю"),
+                   ("/расписание все", "📤 Пакеты"), ("/музыка", "🎵 Музыка канала"), ("/music", "🎵"),
+                   ("/музыка авто", "по настроению"), ("/музыка нет", "без музыки"), ("/музыка xyz", "Такой музыки нет"),
+                   ("Неге теңіз тұзды?", "✅ В трекере")]:
+        await cmd(s, exp)
+    if music:
+        name = os.path.splitext(os.path.basename(music))[0]
+        await cmd(f"/музыка {name}", "Для всех роликов")
+        await cmd("/музыка авто", "по настроению")
+    await cmd(f"/отмена {E.mk('review')}", "отменён")
+    await cmd(f"/cancel {E.mk('review')}", "отменён")
+
+    # ---- медиатека: фото, HEIC и видео файлами, видео, кружок ----
+    def ph(fid="photo1", **kw):
+        return E.msg(photo=[{"file_id": fid, "file_unique_id": fid, "width": 480, "height": 360,
+                             "file_size": 9799}], **kw)
+
+    def doc(fid, name, mime, size=10_000, **kw):
+        return E.msg(document={"file_id": fid, "file_unique_id": fid, "file_name": name, "mime_type": mime,
+                               "file_size": size}, **kw)
+
+    await c("фото", M.on_photo, E.upd("message", ph(caption="горы")), "📷 В медиатеке", media=True)
+    await c("видео", M.on_video, E.upd("message", E.msg(video={
+        "file_id": "clip1", "file_unique_id": "clip1", "width": 240, "height": 432, "duration": 2,
+        "mime_type": "video/mp4", "file_size": 66624})), "📷 В медиатеке", media=True)
+    await c("кружок", M.on_video, E.upd("message", E.msg(video_note={
+        "file_id": "clip1", "file_unique_id": "clip2", "length": 240, "duration": 2, "file_size": 66624})),
+        "📷 В медиатеке", media=True)
+    await c("фото файлом", M.on_document, E.upd("message", doc("photo1", "IMG_1.JPG", "image/jpeg")),
+            "📷 В медиатеке", media=True)
+    await c("HEIC файлом", M.on_document, E.upd("message", doc("heic1", "IMG_2.HEIC", "image/heic")),
+            "📷 В медиатеке", media=True)
+    await c("видео файлом", M.on_document, E.upd("message", doc("clip1", "clip.mov", "video/quicktime")),
+            "📷 В медиатеке", media=True)
+    await c("файл 25 МБ", M.on_photo, E.upd("message", E.msg(photo=[{
+        "file_id": "big", "file_unique_id": "big", "width": 9000, "height": 9000, "file_size": 25_000_000}])),
+        "больше 20 МБ")
+    await c("документ .txt", M.on_document, E.upd("message", doc("x", "notes.txt", "text/plain")), "Файлом я принимаю")
+    await c("архив 30 МБ", M.on_document, E.upd("message", doc("x", "big.zip", "application/zip", 30_000_000)),
+            "слишком большой")
+    zp = os.path.join(E.C.DATA, "t3-update.zip")
+    import zipfile
+    with zipfile.ZipFile(zp, "w") as z:
+        z.writestr("bot/__init__.py", "")
+    net.add_file("zip1", zp)
+    await c("архив обновления", M.on_document, E.upd("message", doc("zip1", "gylym-test.zip", "application/zip")),
+            "✅ Проверка пройдена")
+    if music:
+        await c("музыка файлом", M.on_document, E.upd("message", doc("music1", "Моя мелодия.mp3", "audio/mpeg")),
+                "🎵 Сохранила музыку")
+        await c("аудио вне записи", M.on_audio, E.upd("message", E.msg(audio={
+            "file_id": "music1", "file_unique_id": "m1", "duration": 120, "title": "Тест мелодия",
+            "file_name": "t.mp3", "mime_type": "audio/mpeg", "file_size": 1000})), "🎵 Сохранила")
+    items = media.recent(50)
+    t.need(len(items) >= 6, f"в медиатеке {len(items)} кадров вместо 6")
+    m1 = items[-1]["id"] if items else 1
+    await cmd("/кадры", "📷 Медиатека")
+    t.need(any(x["m"] == "sendPhoto" for x in net.tg[-3:]), "/кадры: нет миниатюр")
+    await cmd("/media", "📷")
+    await cmd("/kadry", "📷")
+    await cmd(f"/кадры {m1}", f"#{m1}")
+    await cmd(f"/кадры #{m1} метель на трассе", "📷 Поправила")
+    await cmd(f"/кадры описать {m1}", "📷 Описала")
+    await cmd(f"/кадры удалить {items[0]['id'] if items else 1}", "🗑 Удалила")
+    await cmd("/кадры удалить 99999", "Таких кадров нет")
+    await cmd("/кадры 99999", "Такого кадра нет")
+
+    # ---- запись голоса ----
+    await c("голосовое вне записи", M.on_voice, E.upd("message", E.msg(voice={
+        "file_id": "voice1", "file_unique_id": "v0", "duration": 3})), "не жду озвучку")
+    await cmd("/запись", "🎙 Сессия записи")
+    for i in range(3):
+        await c(f"голосовое {i + 1}", M.on_voice, E.upd("message", E.msg(voice={
+            "file_id": "voice1", "file_unique_id": f"v{i}", "duration": 3})), "принята")
+    await c("короткий дубль", M.on_voice, E.upd("message", E.msg(voice={
+        "file_id": "voice1", "file_unique_id": "vs", "duration": 0})), "Слишком коротко")
+    await c("аудиофайл как дубль", M.on_audio, E.upd("message", E.msg(audio={
+        "file_id": "voice1", "file_unique_id": "a1", "duration": 3, "file_name": "take.ogg",
+        "mime_type": "audio/ogg"})), "принята")
+    await btn(f"a|approve|{E.mk('review')}", "добавлен в текущую запись")
+    await cmd("/rec", "🎙")
+    await cmd("/озвучка", "🎙")
+    await cmd("/стоп", "⏸")
+    await btn(f"a|redo|{p_part}|0", f"#{p_part}")
+    await btn(f"a|redolist|{p_voiced}", "какую фразу")
+    await cmd("/стоп", "⏸")
+
+    # ---- кнопки ----
+    E.drain_renders()
+    for data, exp in [
+        (f"a|approve|{p_review}", "одобрен"), (f"a|regen|{E.mk('review')}", "✏️ Переписываю"),
+        (f"a|cancel|{E.mk('review')}", "отменён"), (f"a|later|{p_appr}", "⏳ Хорошо"), ("a|noop|0", "⏳ Хорошо"),
+        (f"a|preview|{p_appr}", "👀 Собираю превью"), (f"a|preview|{p_appr}", "уже собирается"),
+        (f"a|rec|{p_appr}", "🎙 Сессия записи"), (f"a|meta|{p_ready}", "📺"),
+        (f"a|rebuild|{p_ready2}", "снова на сборке"), (f"a|shots|{p_appr}", "реальные кадры к сценам"),
+        (f"a|shotsapply|{p_review}", "Кадров пока нет"), (f"a|pubpack|{p_ready}", "→ YouTube"),
+        (f"a|pubpack|{p_appr}", "Публиковать можно готовый"), (f"a|days|{p_ready}", "выбери день"),
+        (f"a|pubday|{p_ready}|{(datetime.date.today() + datetime.timedelta(days=5)).strftime('%Y%m%d')}",
+         "→ YouTube"), ("a|puball|0", "📤"), ("a|batch|2", "📦"),
+        (f"a|new|{E.sheets.find_row('Неге аспан көк?') or 2}", "🎬 #"),
+        (f"a|sched|{p_ready2}|{(datetime.date.today() + datetime.timedelta(days=3)).strftime('%Y%m%d')}",
+         "стоит на"), (f"a|pub|{p_ready}", "опубликованный"), ("a|noapply|0", "не применяю"),
+    ]:
+        await btn(data, exp)
+    await cmd("/стоп", "⏸")
+    E.drain_renders()
+    if music:
+        name = os.path.splitext(os.path.basename(music))[0]
+        await btn(f"a|musplay|{name}", quiet=True)
+        t.need(any(x["m"] == "sendAudio" for x in net.tg[-3:]), "▶️ музыка не пришла")
+        await btn(f"a|musdef|{name}", "Для всех роликов")
+        await btn("a|musdef|авто", "по настроению")
+    await btn("a|musplay|нет-такой", "Не нашла")
+    # кадры к сценам: ответ фото на сообщение сцены, номером из медиатеки, «Встроить»
+    p_sh = E.mk("approved")
+    await btn(f"a|shots|{p_sh}", "реальные кадры")
+    asks = [x for x in net.sent() if x["text"].startswith(f"#{p_sh} · сцена")]
+    if t.need(len(asks) >= 3, "📷 Кадры: нет сообщений по сценам"):
+        await c("фото ответом на сцену", M.on_photo, E.upd("message", ph(reply=asks[0]["id"])),
+                f"→ #{p_sh}, сцена 1", media=True)
+        await cmd(f"#{m1}", f"→ #{p_sh}, сцена 2", reply=asks[1]["id"])
+        await cmd("вот этот", "ответь его номером", reply=asks[2]["id"])
+        await cmd("#99999", "Таких кадров нет", reply=asks[2]["id"])
+        await btn(f"a|shotsapply|{p_sh}", "🎨 Правлю анимацию")
+    await c("фото ответом на сценарий", M.on_photo,
+            E.upd("message", ph(reply=db.get(p_review)["review_msg_id"])), "агент сам выберет сцену", media=True)
+    # ролик из кадров, описать заново
+    n = db.kv_get("mbatch_n", 0)
+    await btn(f"a|frommedia|{n}", "🎬 #")
+    await btn(f"a|mdesc|{n}", "📷 Описала")
+    await btn("a|frommedia|99999", "уже нет в медиатеке")
+    # контролёр: замечания → правило, автоисправление
+    p_fix = E.mk("approved")
+    db.kv_set(f"review_{p_fix}", {"res": fake.ANSWERS["review"], "kind": "preview"})
+    db.kv_set(f"last_remark_{p_fix}", "облака всегда пушистые")
+    await btn(f"a|rule|{p_fix}", "📌 Запомнил")
+    await btn(f"a|autofix|{p_fix}", "🎨 Правлю анимацию")
+    await btn(f"a|autofix|{E.mk('approved')}", "Замечаний для исправления нет")
+    # ---- ответы (reply) ----
+    await cmd("/вид", "🎨")
+    await cmd("фон потемнее", "🎨 Готово", reply=db.kv_get("look_msg_id"))
+    await cmd("/вид сброс", "по умолчанию")
+    flush = next((x for x in net.sent() if "📷 В медиатеке" in x["text"] and f"#{m1} " in x["text"]), None)
+    if t.need(flush, "нет сообщения медиатеки для ответа"):
+        await cmd("это гора Фудзи", "📷 Поправила", reply=flush["id"])
+        await cmd("да, верно", "👍 Хорошо", reply=flush["id"])
+    gone = net.find("📷 В медиатеке (1):\n• #" + str(items[0]["id"]) + " ") if items else None
+    if gone:                                   # кадр из этого сообщения уже удалён (/кадры удалить)
+        await cmd("это снег", "уже нет в медиатеке", reply=gone["id"])
+    await cmd("Сделай крючок смешнее", "✏️ Переписываю", reply=db.get(p_review)["review_msg_id"])
+    E.drain_renders()
+    p_prev = E.mk("approved")
+    await cmd("облако крупнее", "🎨 Правлю анимацию", reply=db.get(p_prev)["preview_msg_id"])
+    p_vid = E.mk("ready", voiced=True, video=True)
+    await cmd("покажи часы", "голос прежний", reply=db.get(p_vid)["video_msg_id"])
+    t.need((p_vid, "final") in E.drain_renders(), "правка готового видео: пересборка не поставлена")
+    await cmd("что это?", "Чтобы поправить", reply=999_999)
+    # ---- обновление и откат (заглушки вместо git) ----
+    E.drain_renders()
+    with open(M.UPDATE_ZIP, "wb") as f:
+        f.write(b"PK")
+    await btn("a|apply|0", "♻️ Обновление применено")
+    await btn("a|apply|0", "Архив не найден")
+    await btn("a|rollback|0", "↩️ Вернула версию")
+    await btn(f"a|rollto|{'a' * 12}", "↩️ Вернула версию")
+    await btn("a|rollto|zzz", quiet=True)
+    svc.renders.put((p_ready, "final"))                 # идёт сборка — обновление и откат ждут
+    with open(M.UPDATE_ZIP, "wb") as f:
+        f.write(b"PK")
+    await btn("a|apply|0", "Сейчас собирается видео")
+    await btn("a|rollback|0", "откат после неё")
+    await cmd("/обновить", "обновлюсь после неё")
+    E.drain_renders()
+    t.need(log.count("restart") == 3, f"перезапусков {log.count('restart')} вместо 3 (применить, откат ×2)")
+    await btn("x|чужая|1", quiet=True)
+    await btn("a|неизвестно|1", quiet=True)
+    # понедельник 9:00: копия базы, уборка старых видео опубликованных, план, напоминание о пакете
+    old_pub = E.mk("published", voiced=True, video=True)
+    old_video = db.get(old_pub)["video"]
+    ancient = time.time() - 40 * 86400
+    os.utime(old_video, (ancient, ancient))
+    fresh = db.get(p_ready)["video"]
+    await c("еженедельное (пн 9:00)", lambda u, ctx: M.weekly(ctx), None, "Время пакета на неделю")
+    t.need(not os.path.exists(old_video), "еженедельная уборка: старое видео опубликованного не удалено")
+    t.need(os.path.exists(fresh), "еженедельная уборка: удалено свежее видео")
+    t.note(f"{n_calls} команд, кнопок и сообщений, ответов {len(net.sent())}")
+
+
+# ================= 4. сценарист на записанных ответах =================
+def _script_problems(A, s):
+    out = []
+    if not isinstance(s, dict) or not s.get("scenes"):
+        return ["нет сцен"]
+    for i, sc in enumerate(s["scenes"], 1):
+        tpl = sc.get("template")
+        if tpl not in A.TEMPLATES:
+            out.append(f"сцена {i}: шаблон {tpl}")
+            continue
+        extra = set(sc) - {"template", "voice", "params", "transition", "media"}
+        if extra:
+            out.append(f"сцена {i}: лишние поля {sorted(extra)}")
+        if not str(sc.get("voice", "")).strip():
+            out.append(f"сцена {i}: нет текста фразы")
+        if sc.get("transition") and sc["transition"] not in A.TRANSITIONS:
+            out.append(f"сцена {i}: переход {sc['transition']}")
+        p = sc.get("params") or {}
+        bad = set(p) - A.KNOWN_PARAMS.get(tpl, set())
+        if bad:
+            out.append(f"сцена {i}: выдуманные параметры {sorted(bad)}")
+        if p.get("emotion") and p["emotion"] not in A.EMOTIONS:
+            out.append(f"сцена {i}: эмоция {p['emotion']}")
+        if tpl == "scene":
+            for it in p.get("items") or []:
+                if set(it) - A.ITEM_KEYS:
+                    out.append(f"сцена {i}: свойства элемента {sorted(set(it) - A.ITEM_KEYS)}")
+            for a in p.get("actions") or []:
+                if str(a.get("do", "")).lower() not in A.VERBS or set(a) - A.ACTION_KEYS:
+                    out.append(f"сцена {i}: действие {a}")
+    return out
+
+
+def t4_script(t, E):
+    A, net, db = E.agent, E.net, E.db
+    script = fake.ANSWERS["script"]
+    js = json.dumps(script, ensure_ascii=False)
+    db.kv_set("rules", ["тамшыларды кішкентай сал"])
+    cases = [
+        ("верный", [fake.tool(script)], 1, None),
+        ("с выдуманными полями", [fake.tool(fake.ANSWERS["script_invented"])], 1,
+         ["font", "color", "glow", "sparkle", "dance", "speed", "dragonfruit_qq", "#999", "#777"]),
+        ("текстом в обёртке ```json", [fake.text("Вот сценарий:\n```json\n" + js + "\n```\nУдачи!")], 1, None),
+        ("в лишней обёртке {answer: …}", [fake.tool({"answer": script}), fake.tool(script)], 2, None),
+        ("текстом без JSON", [fake.text("Сейчас напишу сценарий про снег, секунду…"), fake.tool(script)], 2, None),
+        ("обрезанный (max_tokens)", [fake.text(js[:700], "max_tokens"), fake.tool(script)], 2, None),
+    ]
+    for name, answers, max_calls, must_miss in cases:
+        net.queue[:] = copy.deepcopy(answers)
+        k = len(net.claude)
+        try:
+            s, msgs = A.write_script("Қар неге ақ?")
+        except Exception:
+            t.bad(f"{name}: {exc_line()}")
+            continue
+        calls = len(net.claude) - k
+        probs = _script_problems(A, s)
+        t.need(not probs, f"{name}: " + "; ".join(probs[:3]))
+        t.need(calls <= max_calls, f"{name}: запросов к Claude {calls}, ожидалось не больше {max_calls}")
+        t.need(msgs and msgs[-1]["role"] == "assistant", f"{name}: переписка без ответа агента")
+        if must_miss:
+            miss = " ".join(s.get("missing") or [])
+            lost = [w for w in must_miss if w not in miss]
+            t.need(not lost, f"{name}: в missing нет {lost}")
+        if name == "верный":
+            req = net.claude[k]
+            t.need(req.get("model") == A.script_model(), f"модель {req.get('model')} вместо {A.script_model()}")
+            t.need("тамшыларды кішкентай сал" in str(req.get("system")), "правило автора не дошло до сценариста")
+            t.need(req.get("tools") and req["tools"][0].get("name") == "answer", "нет инструмента answer")
+            t.need(len(s["scenes"]) == len(script["scenes"]) and s["title"] == script["title"],
+                   "верный ответ разобран не так")
+    net.queue.clear()
+    # ответы, с которыми агент не справляется: ролик отменён, автору — понятная причина, без падения
+    import requests
+    fails = [("ответы не по делу", [fake.text("нет"), fake.text("не могу"), fake.text("нет"), fake.text("нет")]),
+             ("Claude перегружен (529)", [fake.api_error(529, "Overloaded")]),
+             ("обрыв сети", [requests.ConnectionError("Connection reset by peer")])]
+    for name, answers in fails:
+        net.queue[:] = answers
+        k_tg, k_cl = len(net.tg), len(net.claude)
+        try:
+            pid = E.svc.new_project("Неге аспан көк?")
+        except Exception:
+            t.bad(f"{name}: new_project упал: {exc_line()}")
+            continue
+        texts = net.texts(k_tg)
+        with db.conn() as cn:
+            p = db.get(cn.execute("SELECT MAX(id) FROM projects").fetchone()[0])
+        t.need(pid is None and p["stage"] == "cancelled", f"{name}: ролик не отменён ({p['stage']})")
+        t.need(any("агент не справился" in x for x in texts), f"{name}: автору нет причины ({texts[-1:]})")
+        t.need(len(net.claude) - k_cl <= 4, f"{name}: запросов к Claude {len(net.claude) - k_cl}")
+    net.queue.clear()
+    db.kv_set("rules", [])
+    t.note(f"{len(cases)} ответов + {len(fails)} сбоя, запросов к Claude {len(net.claude)}")
+
+
+# ================= 5. правки: текст фраз и голос сохраняются =================
+def t5_revise(t, E):
+    svc, db, net, A = E.svc, E.db, E.net, E.agent
+    E.drain_renders()
+    s0 = fake.ANSWERS["script"]
+
+    def changed(voice_idx=None, scenes=None, emotion="laugh", look=None):
+        s = copy.deepcopy(s0)
+        s["scenes"][0]["params"]["emotion"] = emotion            # картинка поменялась
+        if voice_idx is not None:
+            s["scenes"][voice_idx]["voice"] += " Өте қызық!"
+        if scenes:
+            s["scenes"] = s["scenes"][:scenes]
+        if look:
+            s["look_request"] = look
+        return fake.tool(s)
+
+    # а) озвучен полностью, правка анимации — голос весь прежний, сразу пересборка
+    pid = E.mk("ready", voiced=True, video=True)
+    before = db.get(pid)["voices"]
+    net.queue[:] = [changed()]
+    k = len(net.tg)
+    svc.revise(pid, "облако сделай больше", "video")
+    p = db.get(pid)
+    t.need(p["stage"] == "voiced", f"правка видео: этап {p['stage']} вместо voiced")
+    t.need(p["voices"] == before, "правка видео: голос потерян")
+    t.need(p["script"]["scenes"][0]["params"].get("emotion") == "laugh", "правка видео: новый сценарий не сохранён")
+    t.need([s["voice"] for s in p["script"]["scenes"]] == [s["voice"] for s in s0["scenes"]], "правка видео: текст фраз изменился")
+    t.need((pid, "final") in E.drain_renders(), "правка видео: пересборка не поставлена")
+    t.need(any("голос прежний" in x for x in net.texts(k)), "правка видео: нет сообщения «голос прежний»")
+    # б) агент всё-таки изменил фразу 2 — перезаписать только её, остальной голос сохранён
+    pid = E.mk("ready", voiced=True, video=True)
+    before = db.get(pid)["voices"]
+    net.queue[:] = [changed(voice_idx=1)]
+    k = len(net.tg)
+    svc.revise(pid, "добавь восклицание", "video")
+    p = db.get(pid)
+    t.need(p["stage"] == "approved", f"изменилась фраза: этап {p['stage']} вместо approved")
+    t.need(p["voices"][1] is None and p["voices"][0] == before[0] and p["voices"][2:] == before[2:],
+           "изменилась фраза: голос сохранился не так")
+    t.need(any("изменился текст фраз 2" in x for x in net.texts(k)), "изменилась фраза: автору не сказали, какую перезаписать")
+    E.drain_renders()
+    # в) правка текста на этапе сценария
+    pid = E.mk("review")
+    old_mid = db.get(pid)["review_msg_id"]
+    net.queue[:] = [changed(voice_idx=0)]
+    svc.revise(pid, "крючок смешнее")
+    p = db.get(pid)
+    t.need(p["stage"] == "review" and p["review_msg_id"] != old_mid and len(p["messages"]) == 4,
+           "правка сценария: не сохранилась")
+    # г) автопилот: агент тронул текст — текст фраз возвращается прежний
+    pid = E.mk("approved")
+    net.queue[:] = [changed(voice_idx=2)]
+    ok = svc._silent_fix(pid, "Исправь по замечаниям контролёра: сцена 1: крупнее")
+    p = db.get(pid)
+    t.need(ok and [s["voice"] for s in p["script"]["scenes"]] == [s["voice"] for s in s0["scenes"]],
+           "автопилот: текст фраз изменился")
+    t.need(p["script"]["scenes"][0]["params"].get("emotion") == "laugh", "автопилот: правка анимации потерялась")
+    # д) автопилот: агент выкинул сцены — правку не берём
+    pid = E.mk("approved")
+    net.queue[:] = [changed(scenes=4)]
+    t.need(not svc._silent_fix(pid, "Исправь") and len(db.get(pid)["script"]["scenes"]) == len(s0["scenes"]),
+           "автопилот: принял сценарий с другим числом сцен")
+    # е) правка с пожеланием к общему виду
+    pid = E.mk("approved")
+    net.queue[:] = [changed(look="субтитры крупнее")]
+    svc.revise(pid, "субтитры крупнее во всех роликах", "preview")
+    t.need(E.LOOK.load().get("subtitle_size") == fake.ANSWERS["look"]["changes"]["subtitle_size"],
+           "правка с look_request: общий вид не изменился")
+    E.svc.look_reset()
+    E.drain_renders()
+    # ж) когда править нельзя
+    k = len(net.tg)
+    svc.revise(E.mk("rendering", voiced=True), "что угодно", "video")
+    svc.revise(E.mk("published", voiced=True, video=True), "что угодно", "video")
+    texts = " ".join(net.texts(k))
+    t.need("сейчас собирается" in texts and "уже нельзя править" in texts, "правка во время сборки/после публикации")
+    net.queue.clear()
+    for rec in E.catch.records:
+        if rec.levelno >= logging.ERROR:
+            t.bad("в журнале " + LogCatch.text(rec))
+    t.note("голос сохраняется, текст фраз не меняется, 7 случаев")
+
+
+# ================= 8. медиатека: JPEG, HEIC, видео =================
+def t8_media(t, E):
+    from PIL import Image
+    svc, net, media, db = E.svc, E.net, E.media, E.db
+    rot = os.path.join(E.C.DATA, "t8-rot.jpg")
+    im = Image.open(os.path.join(fake.MEDIA, "photo.jpg"))
+    exif = im.getexif()
+    exif[0x0112] = 6                                       # «повернуть на 90°» — как пишет телефон
+    im.save(rot, "JPEG", exif=exif)
+    bad = os.path.join(E.C.DATA, "t8-bad.heic")
+    with open(bad, "wb") as f:
+        f.write(b"\0" * 2000)
+    files = [("t8jpg", "photo", ".jpg", "photo.jpg", (480, 360)), ("t8heic", "photo", ".heic", "photo.heic", (300, 400)),
+             ("t8mp4", "video", ".mp4", "clip.mp4", (240, 432)), ("t8rot", "photo", ".jpg", rot, (360, 480))]
+    for fid, kind, ext, name, _ in files:
+        net.add_file(fid, name if os.path.isabs(name) else os.path.join(fake.MEDIA, name))
+    net.add_file("t8bad", bad)
+    threading.Thread(target=svc._media_worker, daemon=True).start()       # настоящий фоновый разбор, как в боте
+    k, last = len(net.tg), (media.recent(1) or [{"id": 0}])[0]["id"]
+    for i, (fid, kind, ext, _, _) in enumerate(files):
+        svc.on_media(kind, fid, ext, 10_000, "тест" if i == 0 else "", None, 900 + i)
+    svc.on_media("photo", "t8bad", ".heic", 2000, "", None, 990)
+    svc.media_q.join()
+    end = time.time() + 15
+    while time.time() < end and not any("📷 В медиатеке" in x for x in net.texts(k)):
+        time.sleep(0.2)
+    texts = net.texts(k)
+    t.need(any("📷 В медиатеке (4)" in x for x in texts), "нет сводки «📷 В медиатеке (4)»: " + str(texts[-2:])[:200])
+    t.need(any("Кадр не сохранился" in x and "HEIC" in x for x in texts), "битый HEIC: нет понятной причины")
+    got = [m for m in reversed(media.recent(10)) if m["id"] > last]
+    t.need(len(got) == 4, f"сохранено кадров {len(got)} вместо 4")
+    for m, (fid, kind, ext, name, wh) in zip(got, files):
+        label = os.path.basename(name)
+        t.need(m["kind"] == kind, f"{label}: вид {m['kind']}")
+        t.need((m["w"], m["h"]) == wh, f"{label}: размер {m['w']}×{m['h']} вместо {wh[0]}×{wh[1]}")
+        t.need(m["path"] and os.path.exists(m["path"]) and m["path"].startswith(E.media.MEDIA_DIR),
+               f"{label}: файла нет в медиатеке")
+        t.need(m["thumb"] and os.path.exists(m["thumb"]), f"{label}: нет миниатюры")
+        t.need((m["info"] or {}).get("title") == fake.ANSWERS["vision"]["title"], f"{label}: нет описания Claude")
+        if kind == "video":
+            t.need(abs((m["dur"] or 0) - 2.5) < 0.3, f"{label}: длина {m['dur']}")
+    t.need(not [f for f in os.listdir(media.MEDIA_DIR) if f.startswith("tmp_")], "остались временные файлы")
+    k = len(net.tg)
+    svc.on_media("video", "t8big", ".mp4", 25_000_000)
+    t.need(any("больше 20 МБ" in x for x in net.texts(k)), "файл 25 МБ: нет объяснения")
+    t.note("JPEG, HEIC, видео, поворот по EXIF, битый HEIC, 25 МБ")
+
+
+# ================= 9. пакет публикации =================
+def t9_publish(t, E):
+    svc, db, net, publish = E.svc, E.db, E.net, E.publish
+    s = copy.deepcopy(fake.ANSWERS["script"])
+    s.update(title="Су <қайнайды> & «мұз»", youtube_title='Неге "су" қайнайды? <b>жоқ</b> & т.б.',
+             description="a < b & c > d, «тырнақша» және 'бір'", tags=["<тег>", "&", "ғылым"])
+    now = publish.now()
+
+    def check(pid, label):
+        k = len(net.tg)
+        svc.pubpack(pid)
+        x = next((x for x in net.sent(k) if x["m"] == "sendMessage" and "→ YouTube" in x["text"]), None)
+        if not t.need(x, f"{label}: нет пакета"):
+            return None
+        t.need(x["body"].get("parse_mode") == "HTML", f"{label}: без parse_mode HTML")
+        probs, code = fake.html_problems(x["text"])
+        t.need(not probs, f"{label}: HTML не примет Telegram: {probs[:3]}")
+        btns = [b["callback_data"] for row in (x["body"].get("reply_markup") or {}).get("inline_keyboard", [])
+                for b in row]
+        ymd = next((b.split("|")[3] for b in btns if b.startswith(f"a|sched|{pid}|")), None)
+        if not t.need(ymd, f"{label}: нет кнопки «✅ Запланировала»"):
+            return None
+        day = datetime.datetime.strptime(ymd, "%Y%m%d").date()
+        at = datetime.datetime.combine(day, datetime.time(publish.PUB_HOUR), now.tzinfo)
+        t.need(at > now, f"{label}: дата публикации {day:%d.%m} {publish.PUB_HOUR}:00 уже прошла")
+        t.need(publish.human(day) in x["text"], f"{label}: дата в тексте не та")
+        return day, code, x["text"]
+
+    pid = E.mk("ready", voiced=True, video=True, script=s)
+    got = check(pid, "новый ролик")
+    if got:
+        day, code, text = got
+        t.need(code and code[0] == s["youtube_title"] + " #shorts", f"название в пакете: {code[:1]}")
+        t.need(len(code) >= 2 and code[1] == s["description"], "описание в пакете не то")
+        t.need(day == publish.free_days(1)[0], "предложен не ближайший свободный день")
+        t.need(any(x["m"] == "copyMessage" for x in net.tg[-3:]), "видео не повторено перед пакетом")
+    # ролик уже стоял в расписании, но тот день прошёл — пакет предлагает новый день
+    old = E.mk("published", voiced=True, video=True)
+    publish.take(now.date() - datetime.timedelta(days=3), old)
+    check(old, "день прошёл")
+    # занятые дни не предлагаются
+    busy = E.mk("ready", voiced=True, video=True)
+    d1 = publish.free_days(1)[0]
+    publish.take(d1, busy)
+    t.need(d1 not in publish.free_days(5), "занятый день снова предложен")
+    got = check(busy, "уже стоит")
+    t.need(got and got[0] == d1, "ролик со своим днём: предложен другой день")
+    try:
+        publish.schedule_text()
+    except Exception:
+        t.bad("/расписание: " + exc_line())
+    t.note("HTML без ошибок, дата публикации впереди (и когда старый день прошёл)")
+
+
+# ================= 10. ключи не утекают =================
+FAKE_SECRETS = {
+    "GITHUB_TOKEN": "ghp_TESTfakeTOKENforAUTOTESTS0123456789abcd",
+    "ANTHROPIC_API_KEY": "sk-ant-api03-TESTfakeKEYforAUTOTESTS-0123456789abcdef",
+    "GEMINI_API_KEY": "AIzaSyTEST-fake-gemini-key-012345678901",
+    "YOUTUBE_API_KEY": "AIzaSyTEST-fake-youtube-key-01234567890",
+    "SMTP_PASSWORD": "Pa55-w0rd-very-secret",
+    "MY_SERVICE_TOKEN": "tok_abcdefghijklmnopqrstuv",
+}
+
+
+def t10_secrets(t, E):
+    import requests
+    C, logbuf, net, svc, M = E.C, E.logbuf, E.net, E.svc, E.M
+    os.environ.update(FAKE_SECRETS)
+    tok = C.TELEGRAM_BOT_TOKEN
+    real_tok = "8123456789:AAHfakeTokenForAutotests_abcdefghijk12"
+    secrets = list(FAKE_SECRETS.values()) + [tok, real_tok, real_tok.replace(":", "%3A"), "s3cr3t-pass",
+                                             "eyJhbGciOiJIUzI1NiJ9.e30.abc", "MIIEvQIBADANBgkqhkiG9w0"]
+    samples = [
+        f"HTTPSConnectionPool(host='api.telegram.org'): Max retries exceeded with url: /file/bot{real_tok}/x.jpg",
+        f"GET https://api.telegram.org/bot{real_tok.replace(':', '%3A')}/getFile",
+        f"x-api-key: {FAKE_SECRETS['ANTHROPIC_API_KEY']}",
+        f"https://www.googleapis.com/youtube/v3/search?q=snow&key={FAKE_SECRETS['YOUTUBE_API_KEY']}",
+        "https://user:s3cr3t-pass@github.com/biggalymzhan-netizen/gylym-alemi-factory.git",
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.abc",
+        '{"private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0\\n-----END PRIVATE KEY-----\\n"}',
+        f"remote: {FAKE_SECRETS['GITHUB_TOKEN']} smtp={FAKE_SECRETS['SMTP_PASSWORD']} svc={FAKE_SECRETS['MY_SERVICE_TOKEN']}",
+        f"Claude 401: invalid x-api-key {FAKE_SECRETS['ANTHROPIC_API_KEY']}; gemini {FAKE_SECRETS['GEMINI_API_KEY']}",
+        f"токен бота {tok}",
+    ]
+    for s in samples:
+        m = logbuf.mask(s)
+        leak = [x for x in secrets if x in m]
+        t.need(not leak, f"mask пропустил ключ: «{m[:90]}»")
+    try:
+        from bot import guard
+        m = guard._mask(samples[0])
+        t.need(real_tok not in m, "guard._mask пропустил токен")
+    except Exception:
+        t.bad("guard._mask: " + exc_line())
+    env = E.selfupdate._probe_env(E.C.DATA)
+    leak = [k for k, v in env.items() if v in FAKE_SECRETS.values()]
+    t.need(not leak, f"в окружении проверки остались ключи: {leak}")
+    # сквозь бота: ошибка с адресом и токеном → в чат, журнал и /лог без ключей
+    k = len(net.tg)
+    err = f"HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: /file/bot{tok}/photos/f.jpg"
+
+    def boom():
+        raise requests.ConnectionError(err + f" key={FAKE_SECRETS['GEMINI_API_KEY']}")
+
+    async def go():
+        await M.run(boom)
+        await E.settle(30)
+    asyncio.run(go())
+    net.raise_on["t10"] = err
+    svc.on_media("photo", "t10", ".jpg", 1000)
+    svc.media_q.join()
+    net.reject["sendPhoto"] = f"Bad Request: wrong file, token {tok}"
+    E.M.ui.photo(os.path.join(fake.MEDIA, "photo.jpg"), f"подпись {FAKE_SECRETS['GITHUB_TOKEN']}")
+    net.reject.clear()
+    E.M.ui.send(f"/лог: {FAKE_SECRETS['SMTP_PASSWORD']}")
+    out = net.sent(k)
+    texts = [json.dumps(x["body"], ensure_ascii=False) for x in out]
+    t.need(any("⚠️ Ошибка" in x for x in texts), "ошибка задачи не дошла до чата")
+    t.need(any("Кадр не сохранился" in x for x in texts), "ошибка медиатеки не дошла до чата")
+    t.need(any("не принял" in x for x in texts), "отказ Telegram не дошёл до чата")
+    for x in texts:
+        leak = [s for s in secrets if s in x]
+        t.need(not leak, f"ключ ушёл в чат: «{x[:120]}»")
+    for name in ("bot.log", "errors.jsonl"):
+        p = os.path.join(logbuf.logs_dir(), name)
+        if t.need(os.path.exists(p), f"нет журнала {name}"):
+            body = open(p, encoding="utf-8").read()
+            leak = [s for s in secrets if s in body]
+            t.need(not leak, f"ключ в журнале {name}")
+    t.note(f"{len(samples)} видов ключей, чат, bot.log, errors.jsonl")

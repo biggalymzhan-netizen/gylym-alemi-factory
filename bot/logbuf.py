@@ -49,7 +49,7 @@ _HINTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_
 
 _PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[ключ скрыт]"),
-    (re.compile(r"(?<![\w-])\d{6,12}(?::|%3A)[A-Za-z0-9_-]{30,}"), "***"),                 # токен Telegram-бота
+    (re.compile(r"(?:(?<=bot)|(?<![\w-]))\d{6,12}(?::|%3A)[A-Za-z0-9_-]{30,}"), "***"),     # токен бота (и в адресе /bot…)
     (re.compile(r"sk-ant-[A-Za-z0-9_-]{8,}"), "sk-ant-***"),                                 # Anthropic
     (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "AIza***"),                                     # Google (Gemini, YouTube)
     (re.compile(r"(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{16,}"), "gh***"),                  # GitHub
@@ -269,6 +269,34 @@ def reason(text, limit=300):
 def log_file():
     p = os.path.join(logs_dir(), "bot.log")
     return p if os.path.exists(p) else None
+
+
+# ---------------- автотесты ----------------
+def tests_path():
+    return os.path.join(logs_dir(), "tests.log")
+
+
+def save_tests(text):
+    """Полный отчёт последних автотестов (для /лог тест)."""
+    try:
+        with open(tests_path(), "w", encoding="utf-8") as f:
+            f.write(f"{local_time()}\n{mask(text)[-300_000:]}\n")
+    except OSError:
+        pass
+
+
+def tests_text(limit=3800):
+    try:
+        text = open(tests_path(), encoding="utf-8").read().strip()
+    except OSError:
+        return "🧪 Автотестов ещё не было. Запустить: /тест"
+    when, _, body = text.partition("\n")
+    head, _, details = body.partition("--- подробности ---")
+    out = f"🧪 Автотесты ({when}):\n{head.strip()}"
+    if details.strip():
+        room = limit - len(out) - 30
+        out += "\n\nПодробности:\n" + (details.strip()[:room] + ("…" if len(details.strip()) > room else ""))
+    return out
 
 
 # ---------------- настройка журнала ----------------
