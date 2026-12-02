@@ -222,6 +222,20 @@ faces — true, если крупно видны узнаваемые лица �
 Строго валидный JSON: внутри текстов НЕ используй двойные кавычки (цитаты и надписи — «ёлочками»)."""
 
 
+VISION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"}, "what": {"type": "string"},
+        "objects": {"type": "array", "items": {"type": "object", "properties": {
+            "name": {"type": "string"}, "kk": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}},
+            "required": ["name", "kk", "x", "y"]}},
+        "ideas": {"type": "array", "items": {"type": "string"}},
+        "place": {"type": "string"}, "quality": {"type": "string"}, "faces": {"type": "boolean"}, "text": {"type": "string"},
+    },
+    "required": ["title", "what", "objects", "ideas", "place", "quality", "faces", "text"],
+}
+
+
 def _image_b64(m):
     """Фото → JPEG до 1024 px; видео → три кадра в ряд (начало, середина, конец)."""
     from PIL import Image
@@ -265,10 +279,9 @@ def describe(m, author=False):
     content = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": _image_b64(m)}},
                {"type": "text", "text": VISION_PROMPT.format(extra=extra)}]
     msgs = [{"role": "user", "content": content}]
-    try:
-        info = agent.call_claude_json(msgs, system="Ты внимательный фоторедактор.", max_tokens=2000)
-    except Exception:          # сбой сети или перегрузка — ещё одна попытка
-        info = agent.call_claude_json(msgs, system="Ты внимательный фоторедактор.", max_tokens=2000)
+    # повторы при перегрузке и сбоях сети — внутри agent (раньше здесь была одна своя повторная попытка)
+    info = agent.call_claude_json(msgs, system="Ты внимательный фоторедактор.", max_tokens=6000, schema=VISION_SCHEMA,
+                                  what="описание кадра")
     if not isinstance(info, dict) or not (info.get("what") or info.get("title")):
         raise ValueError("пустое описание")
     cap = (m.get("caption") or "").strip()

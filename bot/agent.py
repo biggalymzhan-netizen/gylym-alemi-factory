@@ -1,6 +1,10 @@
 """Зерек-сценарист на Claude: сценарии Shorts по шаблонам завода и контент-план."""
+import contextlib
 import json
+import logging
 import re
+import threading
+import time
 import requests
 from . import config as C
 
@@ -112,10 +116,12 @@ SYSTEM_TPL = """Ты — сценарист детского научного Yo
   "tags": ["5–10 тегов на казахском и русском"],
   "fact_check": "для автора, на РУССКОМ: ключевые утверждения и насколько они надёжны",
   "missing": ["чего не хватило заводу для честной картинки, на русском. Пусто, если всего хватило"],
-  "look_request": "только если автор просит изменить общий вид ВСЕХ роликов (размер субтитров, Зерека, фон, скорость) — его просьба своими словами; иначе не пиши",
+  "look_request": "только если автор просит изменить общий вид ВСЕХ роликов (размер субтитров, Зерека, фон, скорость) — его просьба своими словами; иначе пустая строка",
   "music": "настроение музыки: wonder (тайна, космос, ночь), playful (весёлые опыты), japan (Япония), think («почему?», размышление) — или название музыки автора",
-  "scenes": [ {"template": "hook", "voice": "...", "params": {...}}, ... ]
+  "scenes": [ {"template": "hook", "voice": "...", "params": "{\\"title\\": \\"...\\", \\"emotion\\": \\"thinking\\"}"}, ... ]
 }
+params каждой сцены — СТРОКА с JSON-объектом параметров шаблона (так устроен формат ответа). В прошлых сценариях
+переписки params может быть объектом — это то же самое.
 Если автор просит правку — верни ПОЛНЫЙ исправленный JSON того же формата."""
 
 
@@ -141,47 +147,172 @@ def script_model():
         return C.AGENT_MODEL
 
 
-def _post(payload):
-    r = requests.post("https://api.anthropic.com/v1/messages", timeout=300, headers={
-        "x-api-key": C.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-        json=payload)
-    data = r.json()
-    if r.status_code != 200:
-        raise RuntimeError(f"Claude {r.status_code}: {data.get('error', {}).get('message', r.text[:300])}")
+# ================= ОДИН ВЫЗОВ CLAUDE ДЛЯ ВСЕХ (шаг 4) =================
+# Повторы при перегрузке и сбоях сети, обрыв по max_tokens → повтор с бо́льшим запасом, ответы JSON — через
+# structured outputs (output_config.format: Claude физически не может вернуть не-JSON), учёт расходов → /расходы.
+API_URL = "https://api.anthropic.com/v1/messages"
+RETRY_STATUS = {408, 409, 429, 500, 502, 503, 504, 529}   # перегрузка, лимит, сбой у Anthropic — пройдёт само
+WAITS = (5, 15, 40)          # паузы между попытками, с: всего 4 попытки ≈ 1 минута ожидания
+MAX_TOKENS_CAP = 32000       # потолок для повтора после обрыва (платится расход, а не лимит)
+_sleep = time.sleep          # автотесты подменяют, чтобы не ждать
+_format_ok = True            # API отклонил output_config → дальше без него (вторая линия — разбор текста)
+_ctx = threading.local()
+log = logging.getLogger("agent")
+
+
+class ClaudeError(RuntimeError):
+    def __init__(self, text, status=None):
+        super().__init__(text)
+        self.status = status
+
+
+@contextlib.contextmanager
+def purpose(what=None, pid=None):
+    """Пометка для учёта расходов: для какого ролика и (если задано) под каким видом идут вызовы внутри.
+    Пример: with agent.purpose("автопилот", pid): agent.revise(...)"""
+    old = (getattr(_ctx, "what", None), getattr(_ctx, "pid", None))
+    if what:
+        _ctx.what = what
+    if pid is not None:
+        _ctx.pid = pid
+    try:
+        yield
+    finally:
+        _ctx.what, _ctx.pid = old
+
+
+# цены за 1 млн токенов: вход, выход (с размышлениями), чтение кэша, запись кэша (5 мин) — platform.claude.com
+PRICES = {"fable": (8, 40, 0.20, 10), "opus": (4, 20, 0.20, 5), "sonnet": (2, 10, 0.10, 2.5),
+          "haiku": (0.10, 0.50, 0.01, 0.125)}
+
+
+def cost(model, u):
+    fam = next((f for f in PRICES if f in str(model)), "sonnet")
+    p = PRICES[fam]
+    if fam == "haiku" and (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                           + u.get("cache_creation_input_tokens", 0)) > 100000:
+        p = (0.50, 2.50, 0.05, 0.625)           # у Haiku длинные запросы дороже
+    return (u.get("input_tokens", 0) * p[0] + u.get("output_tokens", 0) * p[1]
+            + u.get("cache_read_input_tokens", 0) * p[2] + u.get("cache_creation_input_tokens", 0) * p[3]) / 1e6
+
+
+def _record(model, what, usage=None, stop=""):
+    """Строка в таблицу usage. Ошибки учёта не мешают работе."""
+    try:
+        from . import db
+        u = usage or {}
+        db.usage_add(model=model, what=getattr(_ctx, "what", None) or what, pid=getattr(_ctx, "pid", None),
+                     inp=int(u.get("input_tokens") or 0), out=int(u.get("output_tokens") or 0),
+                     cache_read=int(u.get("cache_read_input_tokens") or 0),
+                     cache_write=int(u.get("cache_creation_input_tokens") or 0),
+                     cost=cost(model, u) if u else 0.0, stop=str(stop or ""))
+    except Exception as e:
+        log.warning("учёт расходов: %s", e)
+
+
+def _post(payload, what="другое"):
+    """Один запрос к API с повторами: перегрузка (529), лимит (429), сбои 5xx, сеть. Остальные ошибки — сразу."""
+    model = payload.get("model")
+    last, status = "", None
+    for attempt in range(len(WAITS) + 1):
+        wait = WAITS[min(attempt, len(WAITS) - 1)]
+        try:
+            r = requests.post(API_URL, timeout=(20, 600), json=payload, headers={
+                "x-api-key": C.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"})
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last, status = f"сеть: {str(e)[:200]}", None
+        else:
+            try:
+                data = r.json()
+            except ValueError:
+                data = {}
+            if r.status_code == 200 and isinstance(data, dict) and isinstance(data.get("content"), list):
+                _record(model, what, data.get("usage"), data.get("stop_reason"))
+                return data
+            err = (data.get("error") or {}) if isinstance(data, dict) else {}
+            msg = err.get("message") or r.text[:300]
+            status = r.status_code
+            if status not in RETRY_STATUS and status != 200:
+                raise ClaudeError(f"Claude {status}: {msg}", status)
+            last = f"Claude {status}: {msg}"
+            try:
+                wait = max(wait, min(60.0, float(r.headers.get("retry-after") or 0)))
+            except ValueError:
+                pass
+        _record(model, what, None, "сбой: " + last[:60])
+        if attempt < len(WAITS):
+            log.warning("Claude (%s): %s — попытка %d из %d через %.0f с", what, last, attempt + 1, len(WAITS) + 1, wait)
+            _sleep(wait)
+    raise ClaudeError(f"{last} (Claude недоступен: {len(WAITS) + 1} попытки за ~{sum(WAITS)} с; попробуй позже)", status)
+
+
+def _ask(payload, what):
+    """Запрос + обрыв по max_tokens → один повтор с вдвое бо́льшим запасом. Отказ — понятная ошибка."""
+    data = _post(payload, what)
+    if data.get("stop_reason") == "max_tokens" and payload["max_tokens"] < MAX_TOKENS_CAP:
+        n = min(MAX_TOKENS_CAP, payload["max_tokens"] * 2)
+        log.warning("Claude (%s): ответ оборвался на max_tokens=%d — повтор с %d", what, payload["max_tokens"], n)
+        data = _post(dict(payload, max_tokens=n), what)
+    if data.get("stop_reason") == "refusal":
+        raise ClaudeError("Claude отказался отвечать на этот запрос (refusal)")
     return data
 
 
-def call_claude(messages, system=SYSTEM, max_tokens=4000, model=None):
-    data = _post({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages})
-    return "".join(c.get("text", "") for c in data["content"] if c.get("type") == "text")
+def _text(data):
+    return "".join(c.get("text", "") for c in data.get("content", []) if c.get("type") == "text")
 
 
-def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None, schema=None):
-    """Ответ через «инструмент» answer: его параметры API отдаёт готовым JSON (никаких сломанных кавычек).
-    Новые модели не дают «заставить» вызвать инструмент, поэтому просим словами; ответил текстом — разбираем текст,
-    не вышло — одна повторная просьба."""
-    tool = {"name": "answer", "description": "Весь ответ — в параметрах этого инструмента, строго в формате из инструкции.",
-            "input_schema": schema or {"type": "object"}}
-    sys2 = system + "\n\nОТВЕТ ДАЙ ТОЛЬКО ВЫЗОВОМ ИНСТРУМЕНТА answer: весь JSON — в его параметрах, без текста вокруг."
+def call_claude(messages, system=SYSTEM, max_tokens=8000, model=None, what="другое"):
+    data = _ask({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages}, what)
+    return _text(data)
 
-    def ask(msgs):
-        data = _post({"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": sys2, "messages": msgs,
-                      "tools": [tool], "tool_choice": {"type": "auto"}})
-        for c in data["content"]:
-            if c.get("type") == "tool_use" and isinstance(c.get("input"), dict):
-                return c["input"], None
-        return None, "".join(c.get("text", "") for c in data["content"] if c.get("type") == "text")
 
-    obj, text = ask(messages)
-    if obj is not None:
-        return obj
+def strict(schema):
+    """Схема для structured outputs: у каждого объекта additionalProperties: false (так требует API)."""
+    if isinstance(schema, dict):
+        out = {k: strict(v) for k, v in schema.items()}
+        if out.get("type") == "object":
+            out.setdefault("properties", {})
+            out["additionalProperties"] = False
+        return out
+    if isinstance(schema, list):
+        return [strict(x) for x in schema]
+    return schema
+
+
+def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None, schema=None, what="другое"):
+    """Ответ — JSON строго по схеме (structured outputs: Claude не может вернуть сломанный JSON).
+    Вторая линия — если API не принял схему или ответ всё-таки не разобрать: разбор текста и одна повторная просьба."""
+    global _format_ok
+    payload = {"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages}
+    if schema and _format_ok:
+        payload["output_config"] = {"format": {"type": "json_schema", "schema": strict(schema)}}
+    else:
+        payload["system"] = system + ("\n\nОТВЕТ — ТОЛЬКО валидный JSON без текста вокруг и без markdown"
+                                      + (": " + json.dumps(strict(schema), ensure_ascii=False) if schema else "."))
+    try:
+        data = _ask(payload, what)
+    except ClaudeError as e:
+        low = str(e).lower()
+        if "output_config" not in payload or e.status != 400 or not any(
+                w in low for w in ("output_config", "schema")):
+            raise
+        _format_ok = False           # API не принял схему: дальше по-старому, причина — в /лог
+        log.warning("structured outputs не приняты (%s) — дальше JSON разбираю из текста", str(e)[:200])
+        return call_claude_json(messages, system, max_tokens, model, schema, what)
+    text = _text(data)
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
     try:
         return loose_json(text)
     except ValueError as e:
-        obj, text = ask(list(messages) + [{"role": "assistant", "content": text.strip() or "…"},
-                                         {"role": "user", "content": f"Ответ не разобрать ({e}). Дай тот же ответ "
-                                                                     "вызовом инструмента answer."}])
-        return obj if obj is not None else loose_json(text)
+        log.warning("Claude (%s): ответ не JSON (%s) — прошу ещё раз", what, e)
+        retry = dict(payload, max_tokens=min(MAX_TOKENS_CAP, max_tokens * 2), messages=list(messages) + [
+            {"role": "assistant", "content": text.strip() or "…"},
+            {"role": "user", "content": f"Ответ не разобрать ({e}). Дай тот же ответ: только JSON по формату, без текста."}])
+        return loose_json(_text(_ask(retry, what)))
 
 def loose_json(text):
     """JSON из ответа модели: без обёрток ```json, лишних запятых и «умных» кавычек."""
@@ -208,15 +339,52 @@ RETRY_JSON = ("Ответ должен быть ТОЛЬКО валидным JS
               "непонятен — всё равно напиши лучший сценарий и отметь это в missing.")
 
 
-def ask_script(messages):
-    """Сценарий от агента в гарантированно правильном JSON; если в нём нет сцен — одна повторная попытка."""
-    obj = call_claude_json(messages, system=system(), model=script_model())
+def ask_script(messages, what="сценарий"):
+    """Сценарий от агента: JSON по схеме SCRIPT_SCHEMA; если в нём нет сцен или params не разобрать —
+    одна повторная попытка."""
+    obj = call_claude_json(messages, system=system(), model=script_model(), schema=SCRIPT_SCHEMA,
+                           max_tokens=16000, what=what)
     try:
-        return parse_script(obj)
+        return parse_script(decode_script(obj))
     except (ValueError, json.JSONDecodeError) as e:
+        log.warning("сценарий не разобран (%s) — прошу ещё раз", e)
         retry = list(messages) + [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:6000] or "…"},
                                   {"role": "user", "content": f"{RETRY_JSON} (Ошибка: {e})"}]
-        return parse_script(call_claude_json(retry, system=system(), model=script_model()))
+        return parse_script(decode_script(call_claude_json(retry, system=system(), model=script_model(),
+                                                           schema=SCRIPT_SCHEMA, max_tokens=16000, what=what)))
+
+
+def _unwrap(obj, key):
+    """{"answer": {…}} / {"json": "{…}"} → сам ответ (модель иногда заворачивает его в лишний ключ)."""
+    for _ in range(3):
+        if isinstance(obj, str):
+            obj = loose_json(obj)
+        elif isinstance(obj, dict) and key not in obj and len(obj) == 1:
+            obj = next(iter(obj.values()))
+        else:
+            break
+    return obj
+
+
+def decode_script(obj):
+    """Ответ по SCRIPT_SCHEMA → обычный сценарий: params каждой сцены приходит строкой с JSON — разбираем."""
+    s = _unwrap(obj, "scenes")
+    if not isinstance(s, dict):
+        raise ValueError(f"ответ не по форме: {type(s).__name__}")
+    for i, sc in enumerate(s.get("scenes") or [], 1):
+        if not isinstance(sc, dict):
+            continue
+        p = sc.get("params")
+        if isinstance(p, str):
+            try:
+                sc["params"] = loose_json(p) if p.strip() else {}
+            except ValueError as e:
+                raise ValueError(f"сцена {i}: params не разобрать ({e})") from None
+        elif p is not None and not isinstance(p, dict):
+            sc["params"] = {}
+    if not s.get("look_request"):
+        s.pop("look_request", None)
+    return s
 
 
 KNOWN_PARAMS = {
@@ -234,6 +402,47 @@ MEDIA_KEYS = {"id", "move", "focus", "from"}
 ACTION_KEYS = {"at", "do", "id", "to", "k", "size", "with", "count", "value", "text", "dur", "turns", "inside", "spread"}
 VERBS = {"show", "hide", "move", "grow", "shrink", "scale", "spin", "shake", "pulse", "flash", "highlight", "cross",
          "check", "replace", "split", "gather", "magnify", "zoom", "zoom-out", "emotion", "say", "label", "color"}
+MEDIA_MOVES = ["auto", "zoom-in", "zoom-out", "pan-left", "pan-right", "pan-up", "pan-down", "none"]
+
+
+def _params_doc():
+    tpl = "; ".join(f"{k} — {', '.join(sorted(v)) or 'пусто'}" for k, v in KNOWN_PARAMS.items())
+    return ("params шаблона: JSON-объект, ЗАПИСАННЫЙ СТРОКОЙ. Допустимые ключи по шаблонам: " + tpl
+            + ". Элемент конструктора (items): " + ", ".join(sorted(ITEM_KEYS))
+            + ". Действие (actions): " + ", ".join(sorted(ACTION_KEYS)) + "; do — " + ", ".join(sorted(VERBS))
+            + ". Внутри текстов — «ёлочки», не двойные кавычки.")
+
+
+# Схема ответа сценариста (structured outputs). Конструктор целиком в схему не влезает (у API лимит 24 необязательных
+# поля на запрос), поэтому params — строкой с JSON; её проверяют decode_script и parse_script.
+SCRIPT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "youtube_title": {"type": "string"},
+        "description": {"type": "string"},
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "fact_check": {"type": "string"},
+        "missing": {"type": "array", "items": {"type": "string"}},
+        "look_request": {"type": "string", "description": "пусто, если автор не просит изменить вид всех роликов"},
+        "music": {"type": "string"},
+        "scenes": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "template": {"type": "string", "enum": TEMPLATES},
+                "voice": {"type": "string"},
+                "params": {"type": "string", "description": _params_doc()},
+                "transition": {"type": "string", "enum": TRANSITIONS},
+                "media": {"type": "object", "properties": {
+                    "id": {"type": "integer"}, "move": {"type": "string", "enum": MEDIA_MOVES},
+                    "focus": {"type": "array", "items": {"type": "number"}}, "from": {"type": "number"}},
+                    "required": ["id"]},
+            },
+            "required": ["template", "voice", "params"]}},
+    },
+    "required": ["title", "youtube_title", "description", "tags", "fact_check", "missing", "look_request", "music",
+                 "scenes"],
+}
 
 
 def obj_ok(name):
@@ -375,7 +584,7 @@ def media_block(ids=None):
 def write_script(topic, media_ids=None):
     messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + media_block(media_ids)
                  + good_examples()}]
-    script = ask_script(messages)
+    script = ask_script(messages, "сценарий")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -387,7 +596,7 @@ def write_from_media(ids, hint=""):
            "Минимум в половине сцен — кадры автора (на весь экран или открыткой), между ними — анимация, которая объясняет. "
            "title — сам вопрос на казахском." + (f" Подсказка автора: «{hint}»." if hint else ""))
     messages = [{"role": "user", "content": req + media_block(ids) + good_examples()}]
-    script = ask_script(messages)
+    script = ask_script(messages, "сценарий из кадров")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -395,16 +604,17 @@ def write_from_media(ids, hint=""):
 SHOTS_SYSTEM = """Ты помогаешь автору детского научного канала снять реальные кадры к сценарию Shorts.
 Для каждой сцены по порядку предложи, что снять (коротко, по-русски, до 12 слов, конкретно: что, крупно/общий план,
 фото или видео 5–10 с). Если для сцены реальный кадр не нужен (анимация лучше объясняет, финал) — пустая строка.
-Ответ — ТОЛЬКО JSON-массив строк, по одной на сцену."""
+Ответ — JSON {"shots": [строки, по одной на сцену]}."""
+SHOTS_SCHEMA = {"type": "object", "properties": {"shots": {"type": "array", "items": {"type": "string"}}},
+                "required": ["shots"]}
 
 
 def shot_ideas(script):
     lines = "\n".join(f"{i + 1}. {sc['voice']}" for i, sc in enumerate(script["scenes"]))
-    text = call_claude([{"role": "user", "content": f"Тема: {script.get('title', '')}\nСцены:\n{lines}"}],
-                       system=SHOTS_SYSTEM, max_tokens=800)
-    a, b = text.find("["), text.rfind("]")
-    out = json.loads(text[a:b + 1])
-    return [str(x or "") for x in out][:len(script["scenes"])]
+    ans = call_claude_json([{"role": "user", "content": f"Тема: {script.get('title', '')}\nСцены:\n{lines}"}],
+                           system=SHOTS_SYSTEM, max_tokens=4000, schema=SHOTS_SCHEMA, what="идеи кадров")
+    out = ans.get("shots") if isinstance(ans, dict) else ans
+    return [str(x or "") for x in (out if isinstance(out, list) else [])][:len(script["scenes"])]
 
 
 def revise(messages, request):
@@ -412,7 +622,7 @@ def revise(messages, request):
     messages = messages[-9:]
     while messages and messages[0]["role"] != "user":
         messages.pop(0)
-    script = ask_script(messages)
+    script = ask_script(messages, "правка анимации" if request.startswith(VISUAL_PREFIX[:20]) else "правка")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -467,15 +677,18 @@ PLAN_SYSTEM = """Ты составляешь контент-план детск�
 Каждая тема должна хорошо показываться анимацией: у завода свои рисунки (солнце, Земля, вода, облака, снег, лёд,
 огонь, растения, магнит, молния, звёзды, свет, атомы, термометр, глаз) и 1280 значков — животные, еда, части тела,
 приборы, транспорт, погода, природа. Избегай тем, где главное нельзя показать предметами (абстрактная математика).
-Ответ — ТОЛЬКО JSON-массив строк на РУССКОМ языке, без пояснений."""
+Ответ — JSON {"topics": [темы строками на РУССКОМ языке]}."""
+PLAN_SCHEMA = {"type": "object", "properties": {"topics": {"type": "array", "items": {"type": "string"}}},
+               "required": ["topics"]}
 
 
 def content_plan(n, season, existing):
     prompt = (f"Составь {n} новых тем. Сезон сейчас: {season}.\n"
               f"Эти темы уже есть, не повторяй и не предлагай похожие:\n" + "\n".join(existing[-150:]))
-    text = call_claude([{"role": "user", "content": prompt}], system=PLAN_SYSTEM, max_tokens=3000)
-    a, b = text.find("["), text.rfind("]")
-    items = json.loads(text[a:b + 1])
+    ans = call_claude_json([{"role": "user", "content": prompt}], system=PLAN_SYSTEM, max_tokens=8000,
+                           schema=PLAN_SCHEMA, what="контент-план")
+    items = ans.get("topics") if isinstance(ans, dict) else ans
+    items = items if isinstance(items, list) else []
     seen = {e.strip().lower() for e in existing}
     out = []
     for t in items:

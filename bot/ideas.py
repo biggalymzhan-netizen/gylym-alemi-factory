@@ -1,5 +1,6 @@
 """Идеи: проверка конкурентов на YouTube и мелкие задачи через Gemini (как в старом боте)."""
 import datetime
+import logging
 import requests
 from . import config as C
 
@@ -13,28 +14,66 @@ SEASONAL = {
 }
 
 
+log = logging.getLogger(__name__)
+HAIKU = "claude-haiku-5-5"
+
+
 def gemini(prompt, fallback=""):
+    """Ответ Gemini или fallback. Причина сбоя — в журнал (/лог): раньше она терялась, было только «оценка недоступна»."""
     if not C.GEMINI_API_KEY:
         return fallback
     url = ("https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key="
            + C.GEMINI_API_KEY)
     try:
         r = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
-        return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    except Exception:
+        data = r.json()
+        if r.status_code != 200 or not data.get("candidates"):
+            err = (data.get("error") or {}).get("message") or str(data)[:200]
+            log.warning("Gemini %s: %s", r.status_code, err)
+            return fallback
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception as e:
+        log.warning("Gemini: %s", e)
         return fallback
 
 
+def _haiku(prompt, schema, what):
+    """Запасной путь через Claude Haiku 5.5 (дёшево: ≈ $0.0005 за ответ), с повторами и учётом в /расходы."""
+    from . import agent
+    return agent.call_claude_json([{"role": "user", "content": prompt}], system="Ты помощник детского научного канала.",
+                                  max_tokens=2000, model=HAIKU, schema=schema, what=what)
+
+
 def translate(topic, lang):
-    return gemini(f'Переведи эту тему видео на {lang} язык, только перевод, без пояснений: "{topic}"', topic)
+    prompt = f'Переведи эту тему видео на {lang} язык, только перевод, без пояснений: "{topic}"'
+    out = gemini(prompt, "")
+    if out:
+        return out
+    try:
+        ans = _haiku(prompt, {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+                     "поиск роликов")
+        return str(ans.get("text") or topic).strip() or topic
+    except Exception as e:
+        log.warning("перевод темы: %s", e)
+        return topic
+
+
+EVAL_PROMPT = '''Оцени тему для научно-популярного YouTube-видео для детей 8-12 лет на казахском языке: "{topic}"
+Критерии (1-5): программа РК (ГОСО), реальный вопрос ребёнка, потенциал анимации, сезонность сейчас.'''
 
 
 def evaluate(topic):
-    return gemini(f'''Оцени тему для научно-популярного YouTube-видео для детей 8-12 лет на казахском языке: "{topic}"
-Критерии (1-5): программа РК (ГОСО), реальный вопрос ребёнка, потенциал анимации, сезонность сейчас.
-Ответь СТРОГО:
-Оценка: [1-5]
-Причина: [одно короткое предложение]''', "оценка недоступна")
+    out = gemini(EVAL_PROMPT.format(topic=topic) + "\nОтветь СТРОГО:\nОценка: [1-5]\nПричина: [одно короткое предложение]", "")
+    if out:
+        return out
+    try:
+        ans = _haiku(EVAL_PROMPT.format(topic=topic) + "\nПричина — одно короткое предложение по-русски.",
+                     {"type": "object", "properties": {"score": {"type": "integer"}, "reason": {"type": "string"}},
+                      "required": ["score", "reason"]}, "оценка темы")
+        return f"Оценка: {max(1, min(5, int(ans.get('score') or 0)))}\nПричина: {ans.get('reason', '')}"
+    except Exception as e:
+        log.warning("оценка темы: %s", e)
+        return "оценка недоступна (причина — /лог)"
 
 
 def youtube_search(query, lang, label):

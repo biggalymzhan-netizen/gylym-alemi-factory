@@ -70,10 +70,11 @@ class Service:
         if not quiet:
             self.ui.send(f"🐆 Зерек пишет сценарий #{pid} «{topic}»… (около минуты)")
         try:
-            script, msgs = agent.write_script(topic)
+            with agent.purpose(pid=pid):
+                script, msgs = agent.write_script(topic)
         except Exception as e:
             db.update(pid, stage="cancelled")
-            self.ui.send(f"⚠️ #{pid}: агент не справился: {e}")
+            self.ui.send(f"⚠️ #{pid}: агент не справился: {e}\nПодробно: /лог")
             return None
         mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
         db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid)
@@ -107,9 +108,10 @@ class Service:
         visual = mode in ("preview", "video")
         self.ui.send(f"🎨 Правлю анимацию #{pid}…" if visual else f"✏️ Переписываю #{pid}…")
         try:
-            script, msgs = agent.revise(p["messages"], (agent.VISUAL_PREFIX + request) if visual else request)
+            with agent.purpose(pid=pid):
+                script, msgs = agent.revise(p["messages"], (agent.VISUAL_PREFIX + request) if visual else request)
         except Exception as e:
-            self.ui.send(f"⚠️ #{pid}: {e}")
+            self.ui.send(f"⚠️ #{pid}: {e}\nПодробно: /лог")
             return
         self._note_missing(script)
         lr = script.pop("look_request", None)
@@ -692,7 +694,8 @@ class Service:
         """Правка анимации без сообщений автору (для автопилота). Текст фраз не меняется."""
         p = db.get(pid)
         try:
-            script, msgs = agent.revise(p["messages"], agent.VISUAL_PREFIX + request)
+            with agent.purpose("автопилот", pid):
+                script, msgs = agent.revise(p["messages"], agent.VISUAL_PREFIX + request)
         except Exception as e:
             log.warning("autofix: %s", e)
             return False
@@ -714,7 +717,8 @@ class Service:
         p = db.get(pid)
         try:
             job = json.load(open(job_path, encoding="utf-8")) if os.path.exists(job_path) else None
-            return review.review(video, p["script"], job, use_ai=db.kv_get("review_ai", True), warnings=warnings)
+            with agent.purpose(pid=pid):
+                return review.review(video, p["script"], job, use_ai=db.kv_get("review_ai", True), warnings=warnings)
         except Exception as e:
             log.warning("review: %s", e)
             return None
@@ -798,16 +802,25 @@ class Service:
                           + (f", от {lo} до {hi}" if lo is not None else "") + ")"
                           for k, (dv, lo, hi, d) in LOOK.SPEC.items())
         system = ("Ты настраиваешь общий вид роликов. Доступные настройки:\n" + spec +
-                  "\nОтветь ТОЛЬКО JSON: {\"changes\": {ключ: новое значение}, \"comment\": \"что сделал, по-русски, коротко\"}. "
+                  "\nОтветь JSON: {\"changes\": [{\"key\": ключ, \"value\": новое значение строкой}], "
+                  "\"comment\": \"что сделал, по-русски, коротко\"}. "
                   "Меняй только то, о чём просят; «крупнее/побольше» — примерно на 20–30%. "
                   "Если просьбу нельзя выполнить этими настройками — changes пустой, а в comment объясни.")
+        schema = {"type": "object", "properties": {
+            "changes": {"type": "array", "items": {"type": "object", "properties": {
+                "key": {"type": "string", "enum": list(LOOK.SPEC)}, "value": {"type": "string"}},
+                "required": ["key", "value"]}},
+            "comment": {"type": "string"}}, "required": ["changes", "comment"]}
         try:
-            text = agent.call_claude([{"role": "user", "content": request}], system=system, max_tokens=600)
-            ans = json.loads(text[text.find("{"):text.rfind("}") + 1])
+            ans = agent.call_claude_json([{"role": "user", "content": request}], system=system, max_tokens=4000,
+                                         schema=schema, what="вид")
+            raw = ans.get("changes") or {}
+            if isinstance(raw, list):                  # [{key, value}] → {key: value}
+                raw = {str(x.get("key")): x.get("value") for x in raw if isinstance(x, dict)}
         except Exception as e:
-            self.ui.send(f"⚠️ Не понял просьбу про вид: {e}")
+            self.ui.send(f"⚠️ Не понял просьбу про вид: {e}\nПодробно: /лог")
             return
-        ch = LOOK.clean(ans.get("changes") or {})
+        ch = LOOK.clean(raw if isinstance(raw, dict) else {})
         if not ch:
             self.ui.send("🎨 Ничего не поменял. " + str(ans.get("comment", "")))
             return
@@ -1069,10 +1082,11 @@ class Service:
         self.ui.send(f"🐆 Зерек смотрит кадры {', '.join('#' + str(i) for i in ids)} и придумывает вопрос… (около минуты)")
         pid = db.create("Ролик из кадров " + ", ".join("#" + str(i) for i in ids))
         try:
-            script, msgs = agent.write_from_media(ids, hint)
+            with agent.purpose(pid=pid):
+                script, msgs = agent.write_from_media(ids, hint)
         except Exception as e:
             db.update(pid, stage="cancelled")
-            self.ui.send(f"⚠️ #{pid}: агент не справился: {e}")
+            self.ui.send(f"⚠️ #{pid}: агент не справился: {e}\nПодробно: /лог")
             return
         row = None
         try:
@@ -1091,7 +1105,8 @@ class Service:
             return
         sc = p["script"]["scenes"]
         try:
-            ideas_ = agent.shot_ideas(p["script"])
+            with agent.purpose(pid=pid):
+                ideas_ = agent.shot_ideas(p["script"])
         except Exception as e:
             log.warning("shot ideas: %s", e)
             ideas_ = []
@@ -1170,6 +1185,66 @@ class Service:
         cur = agent.script_model()
         self.ui.send(f"🧠 Сценарии пишет: {cur}.\n/модель sonnet — по умолчанию, дешевле; /модель opus; "
                      "/модель fable — самая сильная и самая дорогая. Описание кадров и контролёр не меняются.")
+
+    # ---------------- РАСХОДЫ (/расходы) ----------------
+    def costs(self, arg=""):
+        """/расходы [дней] — сколько ушло на Claude по счётчику бота (цены — agent.PRICES)."""
+        import datetime
+        import zoneinfo
+        m = re.search(r"\d+", arg or "")
+        days = max(1, min(int(m.group()) if m else 30, 365))
+        try:
+            tz = zoneinfo.ZoneInfo(C.TIMEZONE)
+        except Exception:
+            tz = datetime.timezone(datetime.timedelta(hours=5))
+        now = datetime.datetime.now(tz)
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        start = min(midnight, now.timestamp() - days * 86400)
+        rows = db.usage_since(min(start, now.timestamp() - 30 * 86400))
+        if not rows:
+            self.ui.send("💰 Расходы на Claude: пока ни одного вызова не записано (счётчик работает с этого обновления).")
+            return
+        ok = [r for r in rows if not str(r.get("stop") or "").startswith("сбой")]
+        fails = [r for r in rows if str(r.get("stop") or "").startswith("сбой")]
+
+        def tot(since):
+            rs = [r for r in ok if r["ts"] >= since]
+            return f"${sum(r['cost'] or 0 for r in rs):.2f} · запросов {len(rs)}"
+
+        t = ["💰 Расходы на Claude (счётчик бота, примерно)",
+             f"Сегодня: {tot(midnight)}",
+             f"7 дней: {tot(now.timestamp() - 7 * 86400)}",
+             f"30 дней: {tot(now.timestamp() - 30 * 86400)}"]
+        per = [r for r in ok if r["ts"] >= now.timestamp() - days * 86400]
+        if per:
+            by = {}
+            for r in per:
+                k = r.get("what") or "другое"
+                c, n = by.get(k, (0.0, 0))
+                by[k] = (c + (r["cost"] or 0), n + 1)
+            t.append(f"\nЗа {days} дн. — на что:")
+            t += [f"• {k} — ${c:.2f} ({n})" for k, (c, n) in sorted(by.items(), key=lambda x: -x[1][0])]
+            mod = {}
+            for r in per:
+                k = str(r.get("model") or "?").replace("claude-", "")
+                mod[k] = mod.get(k, 0.0) + (r["cost"] or 0)
+            t.append("Модели: " + ", ".join(f"{k} ${v:.2f}" for k, v in sorted(mod.items(), key=lambda x: -x[1])))
+            vid = {}
+            for r in per:
+                if r.get("pid"):
+                    vid[r["pid"]] = vid.get(r["pid"], 0.0) + (r["cost"] or 0)
+            if vid:
+                top = max(vid.items(), key=lambda x: x[1])
+                t.append(f"На ролик: в среднем ${sum(vid.values()) / len(vid):.2f} (роликов {len(vid)}), "
+                         f"дороже всех #{top[0]} — ${top[1]:.2f}")
+            n = lambda k: f"{sum(r[k] or 0 for r in per):,}".replace(",", " ")
+            t.append(f"Токены: вход {n('input')}, выход (с размышлениями) {n('output')}, из кэша {n('cache_read')}")
+            cut = sum(1 for r in per if r.get("stop") == "max_tokens")
+            f7 = [r for r in fails if r["ts"] >= now.timestamp() - days * 86400]
+            if f7 or cut:
+                t.append(f"Сбои: неудачных попыток {len(f7)} (бот повторил сам), оборванных ответов {cut}")
+        t.append("\n/расходы 7 — за неделю. Точный счёт — console.anthropic.com → Usage; там же лимит в месяц.")
+        self.ui.send("\n".join(t))
 
     # ---------------- МУЗЫКА (/музыка) ----------------
     def on_music(self, file_id, name, ext, size=0):

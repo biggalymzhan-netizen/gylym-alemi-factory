@@ -131,6 +131,18 @@ def text(t, stop="end_turn"):
     return msg([{"type": "text", "text": t}], stop)
 
 
+def answer(obj, stop="end_turn"):
+    """Ответ в формате structured outputs (output_config.format): JSON текстом. У сценария params — строкой,
+    как требует SCRIPT_SCHEMA (конструктор целиком в схему API не влезает)."""
+    o = copy.deepcopy(obj)
+    if isinstance(o, dict) and isinstance(o.get("scenes"), list):
+        o.setdefault("look_request", "")
+        for sc in o["scenes"]:
+            if isinstance(sc, dict) and isinstance(sc.get("params"), dict):
+                sc["params"] = json.dumps(sc["params"], ensure_ascii=False)
+    return text(json.dumps(o, ensure_ascii=False), stop)
+
+
 def api_error(status, message):
     """Ответ API с ошибкой (перегрузка, лимит…): заглушка вернёт его с этим HTTP-кодом."""
     return {"_status": status, "type": "error", "error": {"type": "overloaded_error", "message": message}}
@@ -149,6 +161,38 @@ def _last_script(payload):
     return None
 
 
+def schema_problems(schema):
+    """Что настоящий API не принял бы в output_config.format (лимиты structured outputs)."""
+    probs, optional, unions = [], 0, 0
+
+    def walk(x, path):
+        nonlocal optional, unions
+        if isinstance(x, dict):
+            if "anyOf" in x or isinstance(x.get("type"), list):
+                unions += 1
+            if x.get("type") == "object":
+                if x.get("additionalProperties") is not False:
+                    probs.append(f"{path or 'корень'}: нет additionalProperties: false")
+                props = x.get("properties") or {}
+                optional += len([k for k in props if k not in (x.get("required") or [])])
+                for k in x.get("required") or []:
+                    if k not in props:
+                        probs.append(f"{path}: required «{k}» нет в properties")
+            for k, v in x.items():
+                walk(v, f"{path}.{k}" if path else k)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v, path)
+    walk(schema, "")
+    if (schema or {}).get("type") != "object":
+        probs.append("корень схемы — не объект")
+    if optional > 24:
+        probs.append(f"необязательных полей {optional} > 24")
+    if unions > 16:
+        probs.append(f"полей с несколькими типами {unions} > 16")
+    return probs
+
+
 def auto_answer(payload):
     """Ответ «по смыслу» запроса — для команд, где важен не сам ответ, а что бот с ним справляется."""
     system = str(payload.get("system") or "")
@@ -157,22 +201,26 @@ def auto_answer(payload):
     if "сценарист детского научного" in system:
         s = _last_script(payload)
         if s is None or "Правка" not in last:
-            return tool(copy.deepcopy(ANSWERS["script"]))
+            return answer(ANSWERS["script"])
         s = copy.deepcopy(s)
         for sc in s["scenes"]:                         # правка анимации: картинка другая, текст фраз тот же
             if sc.get("template") == "hook":
                 sc.setdefault("params", {})["emotion"] = "surprised"
-        return tool(s)
+        return answer(s)
     if "фоторедактор" in system:
-        return tool(copy.deepcopy(ANSWERS["vision"]))
+        return answer(ANSWERS["vision"])
     if "режиссёр детского научного" in system:
-        return tool(copy.deepcopy(ANSWERS["review"]))
+        return answer(ANSWERS["review"])
     if "контент-план" in system:
-        return text(json.dumps(ANSWERS["plan"], ensure_ascii=False))
+        return answer({"topics": ANSWERS["plan"]})
     if "общий вид роликов" in system:
-        return text(json.dumps(ANSWERS["look"], ensure_ascii=False))
+        return answer({"changes": [{"key": k, "value": str(v)} for k, v in ANSWERS["look"]["changes"].items()],
+                       "comment": ANSWERS["look"]["comment"]})
     if "реальные кадры к сценарию" in system:
-        return text(json.dumps(ANSWERS["shots"], ensure_ascii=False))
+        return answer({"shots": ANSWERS["shots"]})
+    if "помощник детского научного канала" in system:        # запасной путь поиска роликов (Haiku)
+        props = (((payload.get("output_config") or {}).get("format") or {}).get("schema") or {}).get("properties", {})
+        return answer({"score": 4, "reason": "Тест: понятный вопрос ребёнка"} if "score" in props else {"text": "test"})
     return text("{}")
 
 
@@ -265,6 +313,14 @@ class Net:
         if host == "api.telegram.org":
             return self._telegram(url, body)
         if host == "api.anthropic.com":
+            fmt = (body.get("output_config") or {}).get("format")
+            if fmt:                                   # как настоящий API: схема вне лимитов → 400
+                probs = schema_problems(fmt.get("schema"))
+                if probs:
+                    with self.lock:
+                        self.claude.append(body)
+                    return 400, {"type": "error", "error": {"type": "invalid_request_error",
+                                                            "message": "output_config.format.schema: " + "; ".join(probs)}}
             with self.lock:
                 self.claude.append(body)
                 ans = self.queue.pop(0) if self.queue else auto_answer(body)

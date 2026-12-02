@@ -71,6 +71,8 @@ class Env:
         finally:
             threading.Thread.start = real_start
         self.svc = M.svc
+        self.waits = []                       # паузы agent между повторами — без настоящего ожидания
+        agent._sleep = self.waits.append
         self.seq = itertools.count(1)
         self.chat = int(C.TELEGRAM_CHAT_ID or 777000)
         import types
@@ -351,6 +353,14 @@ async def t3_handlers(t, E):
                    ("/музыка авто", "по настроению"), ("/музыка нет", "без музыки"), ("/музыка xyz", "Такой музыки нет"),
                    ("Неге теңіз тұзды?", "✅ В трекере")]:
         await cmd(s, exp)
+    x = net.find("✅ В трекере")
+    t.need(x and "Оценка: 4" in x["text"], "проверка темы: оценка недоступна (запасной путь через Claude не сработал)")
+    # расходы: после сценариев, плана и /вид счётчик уже есть
+    for s, exp in [("/расходы", "На ролик"), ("/расход 1", "За 1 дн."), ("/costs 7", "💰"), ("/cost", "💰")]:
+        await cmd(s, exp)
+    x = net.find("💰 Расходы")
+    t.need(x and "сценарий" in x["text"] and "контент-план" in x["text"] and "$" in x["text"],
+           "/расходы: нет разбивки по видам вызовов")
     if music:
         name = os.path.splitext(os.path.basename(music))[0]
         await cmd(f"/музыка {name}", "Для всех роликов")
@@ -576,18 +586,28 @@ def t4_script(t, E):
     script = fake.ANSWERS["script"]
     js = json.dumps(script, ensure_ascii=False)
     db.kv_set("rules", ["тамшыларды кішкентай сал"])
+    import requests
     cases = [
-        ("верный", [fake.tool(script)], 1, None),
-        ("с выдуманными полями", [fake.tool(fake.ANSWERS["script_invented"])], 1,
+        ("верный", [fake.answer(script)], 1, None),
+        ("с выдуманными полями", [fake.answer(fake.ANSWERS["script_invented"])], 1,
          ["font", "color", "glow", "sparkle", "dance", "speed", "dragonfruit_qq", "#999", "#777"]),
+        ("params объектом, а не строкой", [fake.text(js)], 1, None),
         ("текстом в обёртке ```json", [fake.text("Вот сценарий:\n```json\n" + js + "\n```\nУдачи!")], 1, None),
-        ("в лишней обёртке {answer: …}", [fake.tool({"answer": script}), fake.tool(script)], 2, None),
-        ("текстом без JSON", [fake.text("Сейчас напишу сценарий про снег, секунду…"), fake.tool(script)], 2, None),
-        ("обрезанный (max_tokens)", [fake.text(js[:700], "max_tokens"), fake.tool(script)], 2, None),
+        ("в лишней обёртке {answer: …}", [fake.text(json.dumps({"answer": script}, ensure_ascii=False))], 1, None),
+        ("текстом без JSON", [fake.text("Сейчас напишу сценарий про снег, секунду…"), fake.answer(script)], 2, None),
+        ("обрезанный (max_tokens) → повтор с запасом", [fake.text(js[:700], "max_tokens"), fake.answer(script)], 2, None),
+        ("params не разобрать → повтор", [fake.text(json.dumps(dict(script, scenes=[dict(script["scenes"][0],
+                                                                                         params="{title: ")]),
+                                                               ensure_ascii=False)), fake.answer(script)], 2, None),
+        ("перегрузка 529 → повтор", [fake.api_error(529, "Overloaded"), fake.answer(script)], 2, None),
+        ("лимит 429 → повтор", [fake.api_error(429, "Rate limited"), fake.answer(script)], 2, None),
+        ("сбой 500 → повтор", [fake.api_error(500, "Internal error"), fake.answer(script)], 2, None),
+        ("обрыв сети → повтор", [requests.ConnectionError("Connection reset by peer"), fake.answer(script)], 2, None),
+        ("таймаут → повтор", [requests.ReadTimeout("Read timed out"), fake.answer(script)], 2, None),
     ]
     for name, answers, max_calls, must_miss in cases:
         net.queue[:] = copy.deepcopy(answers)
-        k = len(net.claude)
+        k, kw, kl = len(net.claude), len(E.waits), len(E.catch.records)
         try:
             s, msgs = A.write_script("Қар неге ақ?")
         except Exception:
@@ -598,6 +618,14 @@ def t4_script(t, E):
         t.need(not probs, f"{name}: " + "; ".join(probs[:3]))
         t.need(calls <= max_calls, f"{name}: запросов к Claude {calls}, ожидалось не больше {max_calls}")
         t.need(msgs and msgs[-1]["role"] == "assistant", f"{name}: переписка без ответа агента")
+        src = fake.ANSWERS["script_invented"] if must_miss else script
+        t.need(len(s["scenes"]) == len(src["scenes"]) and s["title"] == src["title"], f"{name}: ответ разобран не так")
+        if "→ повтор" in name and ("529" in name or "429" in name or "500" in name or "сети" in name
+                                   or "таймаут" in name):
+            t.need(len(E.waits) - kw == 1 and E.waits[-1] >= 1, f"{name}: нет паузы перед повтором ({E.waits[kw:]})")
+        if "max_tokens" in name and calls == 2:
+            t.need(net.claude[k + 1]["max_tokens"] > net.claude[k]["max_tokens"],
+                   f"{name}: повтор без запаса ({net.claude[k]['max_tokens']} → {net.claude[k + 1]['max_tokens']})")
         if must_miss:
             miss = " ".join(s.get("missing") or [])
             lost = [w for w in must_miss if w not in miss]
@@ -606,16 +634,27 @@ def t4_script(t, E):
             req = net.claude[k]
             t.need(req.get("model") == A.script_model(), f"модель {req.get('model')} вместо {A.script_model()}")
             t.need("тамшыларды кішкентай сал" in str(req.get("system")), "правило автора не дошло до сценариста")
-            t.need(req.get("tools") and req["tools"][0].get("name") == "answer", "нет инструмента answer")
-            t.need(len(s["scenes"]) == len(script["scenes"]) and s["title"] == script["title"],
-                   "верный ответ разобран не так")
+            fmt = (req.get("output_config") or {}).get("format") or {}
+            t.need(fmt.get("type") == "json_schema", "сценарист без structured outputs (output_config.format)")
+            t.need(not fake.schema_problems(fmt.get("schema")),
+                   "схема сценария: " + "; ".join(fake.schema_problems(fmt.get("schema"))[:3]))
+            t.need(req.get("max_tokens", 0) >= 16000, f"мало max_tokens у сценариста: {req.get('max_tokens')}")
+            t.need(not req.get("tools"), "в запросе остался инструмент answer")
+            t.need(len(E.catch.records) == kl, "верный ответ: предупреждения в журнале")
     net.queue.clear()
+    t.need(A._format_ok, "API «не принял» схему — бот перешёл на разбор текста")
+    # схемы всех JSON-ответов проходят лимиты structured outputs
+    from bot import review as R, media as MD
+    for nm, sch in (("сценарий", A.SCRIPT_SCHEMA), ("контролёр", R.REVIEW_SCHEMA), ("кадр", MD.VISION_SCHEMA),
+                    ("идеи кадров", A.SHOTS_SCHEMA), ("план", A.PLAN_SCHEMA)):
+        pr = fake.schema_problems(A.strict(sch))
+        t.need(not pr, f"схема «{nm}»: " + "; ".join(pr[:3]))
     # ответы, с которыми агент не справляется: ролик отменён, автору — понятная причина, без падения
-    import requests
-    fails = [("ответы не по делу", [fake.text("нет"), fake.text("не могу"), fake.text("нет"), fake.text("нет")]),
-             ("Claude перегружен (529)", [fake.api_error(529, "Overloaded")]),
-             ("обрыв сети", [requests.ConnectionError("Connection reset by peer")])]
-    for name, answers in fails:
+    fails = [("ответы не по делу", [fake.text("нет"), fake.text("не могу"), fake.text("нет"), fake.text("нет")], 4),
+             ("Claude перегружен всё время (529)", [fake.api_error(529, "Overloaded")] * 6, 4),
+             ("сети нет совсем", [requests.ConnectionError("Connection reset by peer")] * 6, 4),
+             ("ключ не подходит (401) — без повторов", [fake.api_error(401, "invalid x-api-key")], 1)]
+    for name, answers, limit in fails:
         net.queue[:] = answers
         k_tg, k_cl = len(net.tg), len(net.claude)
         try:
@@ -628,10 +667,21 @@ def t4_script(t, E):
             p = db.get(cn.execute("SELECT MAX(id) FROM projects").fetchone()[0])
         t.need(pid is None and p["stage"] == "cancelled", f"{name}: ролик не отменён ({p['stage']})")
         t.need(any("агент не справился" in x for x in texts), f"{name}: автору нет причины ({texts[-1:]})")
-        t.need(len(net.claude) - k_cl <= 4, f"{name}: запросов к Claude {len(net.claude) - k_cl}")
+        t.need(len(net.claude) - k_cl <= limit, f"{name}: запросов к Claude {len(net.claude) - k_cl}, ожидалось ≤ {limit}")
+        if "529" in name:
+            t.need(any("недоступен" in x for x in texts), f"{name}: автору не сказано, что Claude недоступен")
+        net.queue.clear()
+    # учёт: каждый удачный вызов — строка с деньгами и пометкой ролика, неудачные попытки — без денег
+    rows = db.usage_since(0)
+    good = [r for r in rows if not str(r["stop"]).startswith("сбой")]
+    t.need(good and all(r["cost"] > 0 and r["what"] for r in good), "учёт: нет строк с ценой и видом вызова")
+    t.need(any(str(r["stop"]).startswith("сбой") and r["cost"] == 0 for r in rows), "учёт: неудачные попытки не видны")
+    t.need(any(r["pid"] for r in rows), "учёт: вызовы не привязаны к ролику")
+    t.need(abs(A.cost("claude-sonnet-5-5", {"input_tokens": 1_000_000, "output_tokens": 100_000}) - 3.0) < 1e-9,
+           "цена Sonnet посчитана не так")
     net.queue.clear()
     db.kv_set("rules", [])
-    t.note(f"{len(cases)} ответов + {len(fails)} сбоя, запросов к Claude {len(net.claude)}")
+    t.note(f"{len(cases)} ответов + {len(fails)} сбоя, запросов к Claude {len(net.claude)}, строк учёта {len(rows)}")
 
 
 # ================= 5. правки: текст фраз и голос сохраняются =================
@@ -649,7 +699,7 @@ def t5_revise(t, E):
             s["scenes"] = s["scenes"][:scenes]
         if look:
             s["look_request"] = look
-        return fake.tool(s)
+        return fake.answer(s)
 
     # а) озвучен полностью, правка анимации — голос весь прежний, сразу пересборка
     pid = E.mk("ready", voiced=True, video=True)

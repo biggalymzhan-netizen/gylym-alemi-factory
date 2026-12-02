@@ -179,8 +179,8 @@ def ai_review(video, script, tech):
         {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
     ]
     msgs = [{"role": "user", "content": content}]
-    # ответ через инструмент answer с точной схемой; при тексте — разбор и одна повторная просьба
-    raw = agent.call_claude_json(msgs, system=_review_system(), max_tokens=3000, schema=REVIEW_SCHEMA)
+    # ответ — JSON строго по схеме (structured outputs); повторы при сбоях и обрыве — в agent
+    raw = agent.call_claude_json(msgs, system=_review_system(), max_tokens=8000, schema=REVIEW_SCHEMA, what="контролёр")
     return _normalize(raw)
 
 
@@ -190,7 +190,7 @@ REVIEW_SCHEMA = {
         "verdict": {"type": "string", "enum": ["ok", "fix"]},
         "summary": {"type": "string"},
         "issues": {"type": "array", "items": {"type": "object", "properties": {
-            "scene": {"type": "integer"}, "level": {"type": "string", "enum": ["важно", "мелочь"]},
+            "scene": {"type": "integer", "description": "номер сцены; 0 — про весь ролик"}, "level": {"type": "string", "enum": ["важно", "мелочь"]},
             "problem": {"type": "string"}, "fix": {"type": "string"}},
             "required": ["scene", "level", "problem", "fix"]}},
     },

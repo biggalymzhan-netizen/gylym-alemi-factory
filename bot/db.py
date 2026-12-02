@@ -30,6 +30,13 @@ CREATE TABLE IF NOT EXISTS projects (
   updated REAL
 );
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL, model TEXT, what TEXT, pid INTEGER,
+  input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
+  cost REAL, stop TEXT
+);
+CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
 """
 
 
@@ -115,3 +122,24 @@ def kv_set(k, v):
     with conn() as c:
         c.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                   (k, json.dumps(v, ensure_ascii=False)))
+
+
+# ---------------- учёт расходов на Claude (/расходы) ----------------
+def usage_add(model, what, pid, inp, out, cache_read, cache_write, cost, stop=""):
+    """Один вызов Claude (stop «сбой: …» — неудачная попытка, без токенов и без денег)."""
+    row = (time.time(), model, what, pid, inp, out, cache_read, cache_write, cost, stop)
+    sql = "INSERT INTO usage(ts,model,what,pid,input,output,cache_read,cache_write,cost,stop) VALUES(?,?,?,?,?,?,?,?,?,?)"
+    try:
+        with conn() as c:
+            c.execute(sql, row)
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        init()                      # база без таблицы (вызов до db.init, проба, тест сборки) — создать и записать
+        with conn() as c:
+            c.execute(sql, row)
+
+
+def usage_since(ts):
+    with conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM usage WHERE ts>=? ORDER BY id", (ts,))]
