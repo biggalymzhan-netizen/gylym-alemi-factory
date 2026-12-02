@@ -80,6 +80,19 @@ CAPABILITIES = f"""ШАБЛОНЫ СЦЕН (template → params):
 - Бери кадр только если он ЧЕСТНО показывает то, о чём фраза. Не подходит — не используй.
 - Видео автора — без звука, голос и музыка свои. Кадры с крупными лицами посторонних — только открыткой или не брать.
 
+КАДРЫ ИЗ ФОТОБАНКА (бот сам найдёт бесплатное фото или видео и проверит его глазами):
+- если честной картинки нет среди своих предметов, значков и кадров автора, а нужен реальный предмет или явление
+  (репей, липучка, вулкан, кит, северное сияние), — закажи кадр в поле stock:
+  {{"ref": "s1", "scene": номер сцены, "query": "что в кадре, по-английски, 2–5 слов: dried burdock burr close up",
+    "what": "что нужно, по-русски", "kind": "photo" или "video" (видео — когда важно движение: извержение, полёт),
+    "fallback": "чем заменить, если честного кадра не найдётся: свой предмет или icon:…"}};
+- в сцене поставь кадр, как кадр автора, только вместо номера — "stock:s1": на весь экран — "media": {{"id": "stock:s1",
+  "move": "auto"}}; открыткой — элемент {{"id": "f", "media": "stock:s1", "label": "…"}};
+- не больше 3 заказов на ролик; не заказывай то, что честно показывают свои предметы и значки, и не заказывай людей,
+  лица, логотипы, надписи. Нечего заказывать — "stock": [].
+- Автор просит другой кадр из фотобанка — закажи заново (можно точнее запрос); прежний кадр в этой сцене не ставь.
+  «Без фото» — убери кадр и покажи значком.
+
 ПРЕДМЕТЫ:
 1) свои, нарисованные в стиле канала (лучше всего): {", ".join(OBJECTS)};
 2) БИБЛИОТЕКА из 1280 значков в цветах канала: "icon:<английское слово>" — icon:leaf, icon:alarm clock, icon:volcano,
@@ -89,6 +102,8 @@ CAPABILITIES = f"""ШАБЛОНЫ СЦЕН (template → params):
 РАЗМЕР: "size"/"sizes": tiny, small, normal, big (в конструкторе ещё huge). Маленький по смыслу предмет (тамшы, кристалл, атом)
 рядом с большим — делай small или tiny, чтобы картинка не спорила со словами.
 Одна идея на сцену. Предмет должен честно иллюстрировать сказанное (не fire для заката, не rainbow для смешения цветов в белый).
+Не подменяй предмет похожим значком (каштан вместо репейника, цепь вместо крючков): поищи точнее в библиотеке значков
+(icon:hook, icon:yarn…) или закажи кадр из фотобанка (ниже).
 Предметы «живые» (снежинка вращается, глаз моргает, облако плывёт), появляются в момент, когда их называют.
 """
 
@@ -104,6 +119,14 @@ SYSTEM_TPL = """Ты — сценарист детского научного Yo
 - Иностранные названия — кириллицей, как произносятся.
 - Только проверенные научные факты школьного уровня. Если не уверен — не пиши. Не упрощай до неправды.
 - Структура: 1) hook — вопрос-крючок; 2) 2–4 сцены объяснения; 3) fact — неожиданный факт («Ойпырмай!»); 4) outro — призыв подписаться и «келесі сұрақта кездесеміз».
+- К зрителю — на «сен» (жазылып қой, байқап көр, ойлан), не на «сіз».
+
+ВОПРОС И ОТВЕТ — ИЗ ЖИЗНИ РЕБЁНКА (особенно когда тема — урок школьной программы):
+- Учебник — только компас. Не пересказывай его и не диктуй определения («… деген — …»); тексты и картинки из учебника не бери.
+- Один вопрос, который ребёнок задал бы сам; ответ — через его жизнь: Астана, зима и мороз, степь, киіз үй, дача, кухня, спорт (дзюдо).
+- Если тема позволяет — простой опыт дома на минуту («байқап көр: …») и частое детское заблуждение («көбі … деп ойлайды, ал шын мәнінде …»).
+- Опыты с током, огнём, горячим, острым — обязательно короткая фраза Ұшқына о безопасности: «Ұшқын ескертеді: тек үлкендермен!».
+  Приёмы дзюдо и другого спорта — «тек жаттықтырушымен!».
 
 %CAPS%
 Эмоции Зерека: %EMOTIONS%.
@@ -118,6 +141,7 @@ SYSTEM_TPL = """Ты — сценарист детского научного Yo
   "missing": ["чего не хватило заводу для честной картинки, на русском. Пусто, если всего хватило"],
   "look_request": "только если автор просит изменить общий вид ВСЕХ роликов (размер субтитров, Зерека, фон, скорость) — его просьба своими словами; иначе пустая строка",
   "music": "настроение музыки: wonder (тайна, космос, ночь), playful (весёлые опыты), japan (Япония), think («почему?», размышление) — или название музыки автора",
+  "stock": [заказы кадров из фотобанка, см. выше; пусто, если не нужно],
   "scenes": [ {"template": "hook", "voice": "...", "params": "{\\"title\\": \\"...\\", \\"emotion\\": \\"thinking\\"}"}, ... ]
 }
 params каждой сцены — СТРОКА с JSON-объектом параметров шаблона (так устроен формат ответа). В прошлых сценариях
@@ -426,6 +450,11 @@ SCRIPT_SCHEMA = {
         "missing": {"type": "array", "items": {"type": "string"}},
         "look_request": {"type": "string", "description": "пусто, если автор не просит изменить вид всех роликов"},
         "music": {"type": "string"},
+        "stock": {"type": "array", "items": {"type": "object", "properties": {
+            "ref": {"type": "string"}, "scene": {"type": "integer"}, "query": {"type": "string"},
+            "what": {"type": "string"}, "kind": {"type": "string", "enum": ["photo", "video"]},
+            "fallback": {"type": "string"}},
+            "required": ["ref", "scene", "query", "what", "kind", "fallback"]}},
         "scenes": {"type": "array", "items": {
             "type": "object",
             "properties": {
@@ -434,14 +463,15 @@ SCRIPT_SCHEMA = {
                 "params": {"type": "string", "description": _params_doc()},
                 "transition": {"type": "string", "enum": TRANSITIONS},
                 "media": {"type": "object", "properties": {
-                    "id": {"type": "integer"}, "move": {"type": "string", "enum": MEDIA_MOVES},
+                    "id": {"type": "string", "description": "номер кадра медиатеки (например 12) или stock:<ref>"},
+                    "move": {"type": "string", "enum": MEDIA_MOVES},
                     "focus": {"type": "array", "items": {"type": "number"}}, "from": {"type": "number"}},
                     "required": ["id"]},
             },
             "required": ["template", "voice", "params"]}},
     },
     "required": ["title", "youtube_title", "description", "tags", "fact_check", "missing", "look_request", "music",
-                 "scenes"],
+                 "stock", "scenes"],
 }
 
 
@@ -450,7 +480,13 @@ def obj_ok(name):
     return name in OBJECTS or bool(icons.resolve(name))
 
 
+_STOCK_REFS = threading.local()        # заказы фотобанка текущего сценария (parse_script) — для media_ok
+
+
 def media_ok(ref):
+    m = re.fullmatch(r"stock:([a-z0-9_-]{1,12})", str(ref).strip().lower())
+    if m:
+        return m.group(1) in (getattr(_STOCK_REFS, "refs", None) or set())
     try:
         from . import media
         return media.get(int(str(ref).lstrip("#"))) is not None
@@ -493,6 +529,18 @@ def parse_script(text):
     s = text if isinstance(text, dict) else _json_block(text)
     if not s.get("scenes"):
         raise ValueError("В сценарии нет сцен")
+    st = [r for r in (s.get("stock") or []) if isinstance(r, dict) and str(r.get("ref", "")).strip()]
+    for r in st:
+        r["ref"] = re.sub(r"[^a-z0-9_-]", "", str(r["ref"]).lower())[:12]
+    s["stock"] = [r for r in st if r["ref"]][:3]
+    _STOCK_REFS.refs = {r["ref"] for r in s["stock"]}
+    try:
+        return _parse_script(s)
+    finally:
+        _STOCK_REFS.refs = set()
+
+
+def _parse_script(s):
     fix = lambda o: o if o is not None and obj_ok(str(o)) else "question"
     for sc in s["scenes"]:
         if sc.get("template") not in TEMPLATES:
@@ -524,7 +572,8 @@ def parse_script(text):
             md = md if isinstance(md, dict) else {"id": md}
             md = {k: v for k, v in md.items() if k in MEDIA_KEYS}
             if md.get("id") is not None and media_ok(md["id"]):
-                md["id"] = int(str(md["id"]).lstrip("#"))
+                ref = str(md["id"]).strip().lower()
+                md["id"] = ref if ref.startswith("stock:") else int(str(md["id"]).lstrip("#"))
                 sc["media"] = md
             else:
                 sc.pop("media", None)
@@ -581,8 +630,13 @@ def media_block(ids=None):
     return head + cat
 
 
-def write_script(topic, media_ids=None):
-    messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + media_block(media_ids)
+def write_script(topic, media_ids=None, lesson=None):
+    """lesson — {"label": "4-сынып · Жаратылыстану · 19-сабақ", "title": "Көлеңкені өзгертуге бола ма?"} (📚 Бағдарлама)."""
+    note = ""
+    if lesson:
+        note = (f"\nТема из школьной программы: {lesson.get('label', '')} «{lesson.get('title', '')}». "
+                "Учебник — только компас: отвечай на вопрос через жизнь ребёнка, не пересказывай учебник.")
+    messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + note + media_block(media_ids)
                  + good_examples()}]
     script = ask_script(messages, "сценарий")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})

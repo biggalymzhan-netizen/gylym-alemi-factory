@@ -15,7 +15,7 @@ import threading
 import time
 import traceback
 
-from . import agent, config as C, curriculum, db, ideas, logbuf, media, publish, review, sheets
+from . import agent, config as C, curriculum, db, ideas, logbuf, media, publish, review, sheets, stock
 from factory import look as LOOK
 
 LOOK_FILE = os.path.join(C.DATA, "look.json")
@@ -76,16 +76,70 @@ class Service:
             self.ui.send(f"🐆 Зерек пишет сценарий #{pid} «{topic}»… (около минуты){tag}")
         try:
             with agent.purpose(pid=pid):
-                script, msgs = agent.write_script(topic)
+                script, msgs = agent.write_script(topic, lesson=curriculum.of(pid) if lesson else None)
         except Exception as e:
             db.update(pid, stage="cancelled")
             self.ui.send(f"⚠️ #{pid}: агент не справился: {e}\nПодробно: /лог")
             return None
+        self._stock(pid, script, msgs)
         mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
         db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid)
         sheets.set_status(row, "Сценарий")
         self._note_missing(script)
         return pid
+
+    # ---------------- АВТОКАДРЫ ИЗ ФОТОБАНКОВ (шаг 8б) ----------------
+    def _stock(self, pid, script, msgs=None, quiet=False):
+        """Заказы сценариста «stock:…» → кадры медиатеки (сценарий меняется на месте). В переписке — уже с номерами
+        кадров, чтобы правка не заказывала то же самое заново. Никогда не оставляет stock:… в сценарии."""
+        reqs = stock.requests_of(script)
+        if not reqs and not stock.refs_in(script):
+            script.pop("stock", None)
+            return []
+        if reqs and stock.enabled() and not quiet:
+            self.ui.send(f"🖼 #{pid}: ищу кадры в фотобанках — " + ", ".join(r["what"] for r in reqs) + "… (≈ 1 мин)")
+        try:
+            with agent.purpose(pid=pid):
+                rep = stock.resolve(script, pid)
+        except Exception as e:
+            log.warning("автокадры #%s: %s", pid, e)
+            rep = stock.resolve(script, pid, search=False)
+        if msgs and msgs[-1].get("role") == "assistant":
+            msgs[-1] = {"role": "assistant", "content": json.dumps(script, ensure_ascii=False)}
+        if rep and not quiet:
+            self.ui.send(stock.report_text(pid, rep))
+        return rep
+
+    def toggle_stock(self, arg=""):
+        a = (arg or "").strip().lower()
+        on = True if a in ("вкл", "on", "да") else False if a in ("выкл", "off", "нет") else not stock.enabled()
+        db.kv_set("stock_auto", on)
+        src = "Pixabay и Wikimedia" if stock.pixabay_key() else "Wikimedia (для Pixabay — /ключ pixabay …)"
+        self.ui.send("🖼 Автокадры из фотобанков: " + (f"включены — ищу в {src}." if on else
+                     "выключены — где нужен реальный кадр, будет значок. /автокадры — включить."))
+
+    def keys(self, arg=""):
+        """/ключ — какие ключи фотобанков есть; /ключ pixabay <ключ> — сохранить; /ключ pixabay удалить."""
+        parts = (arg or "").split()
+        if len(parts) >= 1 and parts[0].lower() == "pixabay":
+            val = parts[1].strip() if len(parts) > 1 else ""
+            if val.lower() in ("удалить", "delete", "нет"):
+                stock.save_key("PIXABAY_API_KEY", "")
+                self.ui.send("🔑 Ключ Pixabay удалён. Кадры ищу только в Wikimedia.")
+                return
+            if not re.fullmatch(r"[A-Za-z0-9-]{20,80}", val):
+                self.ui.send("🔑 Пример: /ключ pixabay 12345678-1a2b3c… — ключ со страницы "
+                             "pixabay.com/api/docs (виден после входа в аккаунт).")
+                return
+            stock.save_key("PIXABAY_API_KEY", val)
+            self.ui.send("🔑 Ключ Pixabay сохранён на сервере (сообщение с ключом удалила). Теперь кадры ищу "
+                         "в Pixabay и Wikimedia.")
+            return
+        self.ui.send("🔑 Фотобанки для автокадров:\n"
+                     f"• Pixabay — {'ключ есть ✅' if stock.pixabay_key() else 'ключа нет'} (фото и видео, лучшее качество)\n"
+                     "• Wikimedia Commons — без ключа (только фото; CC BY — подпись автора сама попадёт в описание)\n"
+                     "Ключ Pixabay бесплатный: зарегистрируйся на pixabay.com → открой pixabay.com/api/docs → "
+                     "скопируй ключ → пришли боту: /ключ pixabay <ключ>.")
 
     def _note_missing(self, script):
         miss = [m for m in (script.get("missing") or []) if m]
@@ -118,6 +172,7 @@ class Service:
         except Exception as e:
             self.ui.send(f"⚠️ #{pid}: {e}\nПодробно: /лог")
             return
+        self._stock(pid, script, msgs)
         self._note_missing(script)
         lr = script.pop("look_request", None)
         if lr:
@@ -819,6 +874,7 @@ class Service:
         except Exception as e:
             log.warning("autofix: %s", e)
             return False
+        self._stock(pid, script, msgs, quiet=True)
         old = p["script"]["scenes"]
         if [s["voice"] for s in script["scenes"]] != [s["voice"] for s in old]:
             # агент тронул текст — для автопилота это запрещено: оставляем прежний текст фраз
@@ -1208,6 +1264,7 @@ class Service:
             db.update(pid, stage="cancelled")
             self.ui.send(f"⚠️ #{pid}: агент не справился: {e}\nПодробно: /лог")
             return
+        self._stock(pid, script, msgs)
         row = None
         try:
             row = sheets.add_idea(script.get("title", "Ролик из кадров"), status="Сценарий")

@@ -44,7 +44,8 @@ def local_time(ts=None, fmt="%d.%m %H:%M"):
 
 
 # ---------------- маскировка ключей ----------------
-SECRET_NAMES = ("TELEGRAM_BOT_TOKEN", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "YOUTUBE_API_KEY", "GITHUB_TOKEN")
+SECRET_NAMES = ("TELEGRAM_BOT_TOKEN", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "YOUTUBE_API_KEY", "GITHUB_TOKEN",
+                "PIXABAY_API_KEY")
 _HINTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "ACCESS_KEY", "PRIVATE_KEY")
 
 _PATTERNS = [

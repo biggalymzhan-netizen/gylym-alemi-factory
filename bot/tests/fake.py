@@ -137,6 +137,7 @@ def answer(obj, stop="end_turn"):
     o = copy.deepcopy(obj)
     if isinstance(o, dict) and isinstance(o.get("scenes"), list):
         o.setdefault("look_request", "")
+        o.setdefault("stock", [])
         for sc in o["scenes"]:
             if isinstance(sc, dict) and isinstance(sc.get("params"), dict):
                 sc["params"] = json.dumps(sc["params"], ensure_ascii=False)
@@ -220,6 +221,9 @@ def auto_answer(payload):
         return answer({"shots": ANSWERS["shots"]})
     if "выбирать темы по школьной программе" in system:     # 📚 Бағдарлама: 3 вопроса по уроку
         return answer(ANSWERS["lesson_q_more"] if "уже были" in last else ANSWERS["lesson_q"])
+    if "подбираешь реальные кадры из бесплатных фотобанков" in system:   # автокадры: берём первый кандидат
+        refs = re.findall(r"Заказ ([a-z0-9_-]+)", json.dumps(payload.get("messages"), ensure_ascii=False))
+        return answer({"picks": [{"ref": r, "pick": 1, "why": "Тест: честно показывает"} for r in refs]})
     if "помощник детского научного канала" in system:        # запасной путь поиска роликов (Haiku)
         props = (((payload.get("output_config") or {}).get("format") or {}).get("schema") or {}).get("properties", {})
         return answer({"score": 4, "reason": "Тест: понятный вопрос ребёнка"} if "score" in props else {"text": "test"})
@@ -299,6 +303,8 @@ class Net:
         self.reject = {}        # метод Telegram → описание отказа
         self.sheet = FakeSheet()
         self.unknown = []       # запросы на неизвестные адреса
+        self.stock = []         # запросы к фотобанкам (адрес, параметры)
+        self.stock_down = False  # True — фотобанки «не отвечают»
         self.ids = itertools.count(5000)
         self.lock = threading.Lock()
 
@@ -330,6 +336,8 @@ class Net:
                 raise ans
             ans = dict(ans)
             return ans.pop("_status", 200), ans
+        if host in ("pixabay.com", "commons.wikimedia.org", "cdn.pixabay.com", "upload.wikimedia.org"):
+            return self._stock(host, url, body)
         if host == "generativelanguage.googleapis.com":
             return 200, {"candidates": [{"content": {"parts": [{"text": "Тест: Оценка: 4"}]}}]}
         if host == "www.googleapis.com" and "/youtube/v3/search" in url:
@@ -339,6 +347,53 @@ class Net:
                                     "statistics": {"viewCount": "1234"}}]}
         self.unknown.append(url)
         return None, f"тест: сеть выключена ({host})"
+
+    # --- фотобанки (автокадры): Pixabay и Wikimedia Commons ---
+    def _stock(self, host, url, body):
+        with self.lock:
+            self.stock.append((url, dict(body or {})))
+        if self.stock_down:
+            return None, f"тест: фотобанк недоступен ({host})"
+        if host in ("cdn.pixabay.com", "upload.wikimedia.org"):
+            name = "clip.mp4" if url.split("?")[0].endswith(".mp4") else "photo.jpg"
+            with open(os.path.join(MEDIA, name), "rb") as f:
+                return 200, f.read()
+        q = str((body or {}).get("q") or (body or {}).get("gsrsearch") or "")
+        if host == "pixabay.com":
+            if not body.get("key"):
+                return 400, {"error": "[ERROR 400] Invalid or missing API key"}
+            if "nothing" in q:
+                return 200, {"total": 0, "hits": []}
+            if "/api/videos" in url:
+                return 200, {"total": 2, "hits": [{
+                    "id": 100 + i, "pageURL": f"https://pixabay.com/videos/test-{i}/", "tags": "test, video",
+                    "duration": 8, "user": f"video_author_{i}", "videos": {
+                        "medium": {"url": f"https://cdn.pixabay.com/video/test{i}.mp4", "width": 1280, "height": 720,
+                                   "size": 66624, "thumbnail": f"https://cdn.pixabay.com/video/test{i}.jpg"},
+                        "tiny": {"url": f"https://cdn.pixabay.com/video/tiny{i}.mp4", "width": 640, "height": 360,
+                                 "size": 30000, "thumbnail": f"https://cdn.pixabay.com/video/tiny{i}.jpg"}}}
+                    for i in (1, 2)]}
+            return 200, {"total": 3, "hits": [{
+                "id": 10 + i, "pageURL": f"https://pixabay.com/photos/test-{i}/", "tags": q,
+                "previewURL": f"https://cdn.pixabay.com/photo/p{i}_150.jpg",
+                "webformatURL": f"https://cdn.pixabay.com/photo/p{i}_640.jpg",
+                "largeImageURL": f"https://cdn.pixabay.com/photo/p{i}_1280.jpg",
+                "imageWidth": 1280, "imageHeight": 1920, "user": f"pixabay_author_{i}"}
+                for i in range(1, min(20, int(body.get("per_page") or 3)) + 1)]}
+        if "nothing" in q:
+            return 200, {"batchcomplete": ""}
+        pages = {}
+        for i, (lic, artist) in enumerate((("CC BY-SA 4.0", "Share Alike"), ("CC BY 4.0", "<a href='x'>Ivan Petrov</a>"),
+                                           ("CC BY-NC 2.0", "NonCommercial"), ("CC0", "Anon"),
+                                           ("Public domain", "Old")), 1):
+            pages[str(500 + i)] = {"pageid": 500 + i, "index": i, "title": f"File:Test {i}.jpg", "imageinfo": [{
+                "url": f"https://upload.wikimedia.org/wikipedia/commons/a/ab/Test_{i}.jpg",
+                "thumburl": f"https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Test_{i}.jpg/1600px-Test_{i}.jpg",
+                "thumbwidth": 1600, "thumbheight": 1067, "width": 3000, "height": 2000, "mime": "image/jpeg",
+                "descriptionurl": f"https://commons.wikimedia.org/wiki/File:Test_{i}.jpg",
+                "extmetadata": {"LicenseShortName": {"value": lic}, "Artist": {"value": artist},
+                                "ObjectName": {"value": f"Test {i}"}}}]}
+        return 200, {"batchcomplete": "", "query": {"pages": pages}}
 
     def _telegram(self, url, body):
         path = url.split("api.telegram.org/", 1)[1].split("?")[0]

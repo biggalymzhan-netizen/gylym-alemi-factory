@@ -36,7 +36,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS media (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT, path TEXT, thumb TEXT, w INTEGER, h INTEGER, dur REAL,
-  caption TEXT, info TEXT, created REAL, used TEXT, deleted INTEGER DEFAULT 0
+  caption TEXT, info TEXT, created REAL, used TEXT, deleted INTEGER DEFAULT 0, source TEXT
 );
 """
 
@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS media (
 def init():
     with db.conn() as c:
         c.executescript(SCHEMA)
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(media)")}
+        if "source" not in cols:                 # фотобанк: откуда кадр, автор, лицензия (шаг 8б)
+            c.execute("ALTER TABLE media ADD COLUMN source TEXT")
 
 
 def _row(r):
@@ -52,6 +55,7 @@ def _row(r):
     d = dict(r)
     d["info"] = json.loads(d["info"]) if d.get("info") else {}
     d["used"] = json.loads(d["used"]) if d.get("used") else []
+    d["source"] = json.loads(d["source"]) if d.get("source") else None
     return d
 
 
@@ -74,8 +78,8 @@ def recent(n=20, days=None):
 def update(mid, **kw):
     sets, vals = [], []
     for k, v in kw.items():
-        if k in ("info", "used"):
-            v = json.dumps(v, ensure_ascii=False)
+        if k in ("info", "used", "source"):
+            v = json.dumps(v, ensure_ascii=False) if v is not None else None
         sets.append(f"{k}=?")
         vals.append(v)
     vals.append(int(mid))
@@ -168,11 +172,17 @@ def ingest(file_id, kind, ext, caption=""):
     """Скачать из Telegram и положить в медиатеку. Возвращает запись (без описания)."""
     tmp = os.path.join(MEDIA_DIR, f"tmp_{uuid.uuid4().hex}{ext}")
     tg_download(file_id, tmp)
+    return store(tmp, kind, ext, caption)
+
+
+def store(tmp, kind, ext, caption="", source=None):
+    """Файл tmp (будет перенесён или удалён) → запись медиатеки. source — откуда кадр (фотобанк, автор, лицензия)."""
     mid = None
     try:
         with db.conn() as c:
-            mid = c.execute("INSERT INTO media(kind,caption,created,used) VALUES(?,?,?,?)",
-                            (kind, caption or "", time.time(), "[]")).lastrowid
+            mid = c.execute("INSERT INTO media(kind,caption,created,used,source) VALUES(?,?,?,?,?)",
+                            (kind, caption or "", time.time(), "[]",
+                             json.dumps(source, ensure_ascii=False) if source else None)).lastrowid
         thumb = os.path.join(THUMBS, f"{mid}.jpg")
         if kind == "photo":
             im = _open_image(tmp)
@@ -299,10 +309,20 @@ def orient(m):
     return "вертикальное" if r < 0.8 else "горизонтальное" if r > 1.25 else "квадратное"
 
 
+def credit(m):
+    """Подпись для описания ролика: кадр из фотобанка — откуда и чей (своё фото — пусто)."""
+    src = (m or {}).get("source") or {}
+    if not src:
+        return ""
+    if src.get("site") == "Pixabay":
+        return f"{src.get('author') or 'автор'} / Pixabay"
+    return ", ".join(x for x in (src.get("author"), src.get("license"), src.get("site")) if x)
+
+
 def short(m):
     kind = f"видео {m['dur']:.0f}с" if m["kind"] == "video" else "фото"
     title = m["info"].get("title") or m.get("caption") or "без описания"
-    return f"#{m['id']} {kind}, {orient(m)} — {title}"
+    return f"#{m['id']} {kind}, {orient(m)} — {title}" + (f" (фотобанк: {m['source'].get('site')})" if m.get("source") else "")
 
 
 def for_agent(m):
@@ -322,6 +342,8 @@ def for_agent(m):
         line += " Есть крупные лица людей — лучше не на весь экран."
     if m.get("used"):
         line += f" Уже было в роликах: {', '.join('#' + str(p) for p in m['used'][:3])}."
+    if m.get("source"):
+        line += f" Кадр из фотобанка ({m['source'].get('site')}), не съёмка автора."
     return line
 
 

@@ -11,6 +11,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.environ.get("DATA_DIR", os.path.join(ROOT, "data"))
 os.makedirs(DATA, exist_ok=True)
 
+# --- ключи, присланные боту командой /ключ (data/keys.json: не в git, не в базе и не в /копия) ---
+KEYS_FILE = os.path.join(DATA, "keys.json")
+try:
+    import json as _json
+    for _k, _v in (_json.load(open(KEYS_FILE, encoding="utf-8")) or {}).items():
+        if _v and not os.environ.get(_k):
+            os.environ[_k] = str(_v)
+except (OSError, ValueError, AttributeError):
+    pass
+
 # --- ключи (.env) ---
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = str(os.environ.get("TELEGRAM_CHAT_ID", ""))

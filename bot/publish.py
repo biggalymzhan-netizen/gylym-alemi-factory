@@ -86,7 +86,7 @@ def package(p, day):
     title = s.get("youtube_title") or s.get("title", "")
     if "#shorts" not in title.lower():
         title = (title + " #shorts").strip()
-    desc = s.get("description", "")
+    desc, playlist = with_labels(p)
     tags = ", ".join(s.get("tags", []))
     e = html.escape
     return (f"📤 <b>#{p['id']} «{e(s.get('title', ''))}» → YouTube</b>\n"
@@ -96,9 +96,40 @@ def package(p, day):
             f"3️⃣ Название (нажми — скопируется):\n<code>{e(title)}</code>\n\n"
             f"4️⃣ Описание:\n<code>{e(desc)}</code>\n\n"
             "5️⃣ Аудитория → «Да, это видео для детей».\n"
-            f"6️⃣ Видимость → «Запланировать» → {day.day} {MONTHS[day.month - 1]}, {PUB_HOUR}:00 → «Загрузить».\n\n"
+            + (f"📚 Плейлист → «{e(playlist)}» (нет такого — «Создать плейлист» с этим названием).\n" if playlist else "")
+            + f"6️⃣ Видимость → «Запланировать» → {day.day} {MONTHS[day.month - 1]}, {PUB_HOUR}:00 → «Загрузить».\n\n"
             + (f"Теги (по желанию, в YouTube Studio):\n<code>{e(tags)}</code>\n\n" if tags else "")
             + "Поставила — нажми «✅ Запланировала».")
+
+
+def with_labels(p):
+    """Описание для YouTube + метка урока («4-сынып · Жаратылыстану · 19-сабақ») и подписи авторов кадров из
+    фотобанков (лицензия CC BY требует указать автора). → (описание, название плейлиста или "")."""
+    s = p.get("script") or {}
+    desc = str(s.get("description", "")).strip()
+    playlist = ""
+    try:
+        from . import curriculum
+        les = curriculum.of(p["id"])
+        if les and les.get("label"):
+            if les["label"] not in desc:
+                desc = f"📚 {les['label']}\n" + desc
+            b, _, _ = curriculum.lesson(les["key"], les["n"])
+            playlist = f"{b['subject']} · {b['grade']}-сынып" if b else ""
+    except Exception:
+        pass
+    try:
+        from . import media
+        credits = []
+        for i in media.ids_in_script(s):
+            c = media.credit(media.get(i))
+            if c and c not in credits:
+                credits.append(c)
+        if credits:
+            desc += "\n\nКадрлар / кадры: " + "; ".join(credits)
+    except Exception:
+        pass
+    return desc, playlist
 
 
 def schedule_text():

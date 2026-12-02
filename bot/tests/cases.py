@@ -536,6 +536,10 @@ async def t3_handlers(t, E):
     t.need(log.count("restart") == 3, f"перезапусков {log.count('restart')} вместо 3 (применить, откат ×2)")
     await btn("x|чужая|1", quiet=True)
     await btn("a|неизвестно|1", quiet=True)
+    # ---- автокадры и ключи (подробно — тест 13) ----
+    for s_, exp in [("/автокадры", "выключены"), ("/stock", "включены"), ("/ключ", "Фотобанки"), ("/key", "Pixabay"),
+                    ("/ключ pixabay короткий", "Пример")]:
+        await cmd(s_, exp)
     # ---- 📚 Бағдарлама (подробно — тест 12) ----
     for s_, exp in [("/бағдарлама", "выбери раздел"), ("/program", "📚"), ("/программа", "📚"),
                     ("/багдарлама 99", "нет урока 99"), ("/урок 19", "Көлеңкені")]:
@@ -651,6 +655,14 @@ def t4_script(t, E):
             t.need(req.get("max_tokens", 0) >= 16000, f"мало max_tokens у сценариста: {req.get('max_tokens')}")
             t.need(not req.get("tools"), "в запросе остался инструмент answer")
             t.need(len(E.catch.records) == kl, "верный ответ: предупреждения в журнале")
+    net.queue.clear()
+    # урок из «📚 Бағдарлама» доходит до сценариста (шаг 9): метка и «не пересказ учебника»
+    net.queue[:] = [fake.answer(script)]
+    k = len(net.claude)
+    A.write_script("Неге түсте көлеңке қысқа?", lesson={"label": "4-сынып · Жаратылыстану · 19-сабақ",
+                                                         "title": "Көлеңкені өзгертуге бола ма?"})
+    body = str(net.claude[k]["messages"]) if len(net.claude) > k else ""
+    t.need("19-сабақ" in body and "не пересказывай учебник" in body, "сценарист не получил урок")
     net.queue.clear()
     t.need(A._format_ok, "API «не принял» схему — бот перешёл на разбор текста")
     # схемы всех JSON-ответов проходят лимиты structured outputs
@@ -806,6 +818,156 @@ async def t12_program(t, E):
     # учёт расходов видит вопросы по уроку
     t.need(any(r["what"] == "вопросы по уроку" for r in db.usage_since(0)), "вопросы по уроку не в /расходы")
     t.note(f"программ {len(books)}, уроков {len(nums)}, роликов по уроку 19: {CU.count(key, 19)}")
+
+
+# ================= 13. автокадры из фотобанков =================
+def _stock_script():
+    s = copy.deepcopy(fake.ANSWERS["script"])
+    s["scenes"][3]["params"]["items"].append({"id": "f", "media": "stock:s1", "label": "тікенек"})
+    s["scenes"][1]["media"] = {"id": "stock:s2", "move": "auto"}
+    s["scenes"][5] = {"template": "scene", "voice": s["scenes"][5]["voice"],
+                      "params": {"items": [{"id": "h", "media": "stock:s3", "label": "ілгек"}]}}
+    s["stock"] = [{"ref": "s1", "scene": 4, "query": "dried burdock burr close up", "what": "репей крупно",
+                   "kind": "photo", "fallback": "icon:hook"},
+                  {"ref": "s2", "scene": 2, "query": "snow crystals macro", "what": "снежинки крупно", "kind": "video",
+                   "fallback": "snowflake"},
+                  {"ref": "s3", "scene": 6, "query": "nothing at all", "what": "липучка", "kind": "photo",
+                   "fallback": "icon:hook"}]
+    return s
+
+
+async def t13_stock(t, E):
+    M, svc, db, net, A, media = E.M, E.svc, E.db, E.net, E.agent, E.media
+    from bot import stock as ST, publish as PB
+    # лицензии: CC0, PD и CC BY — да; SA, NC, ND и непонятное — нет
+    for lic, ok in (("CC0", True), ("Public domain", True), ("CC BY 4.0", True), ("CC BY 2.0", True),
+                    ("CC BY-SA 4.0", False), ("CC BY-NC 2.0", False), ("CC BY-ND 3.0", False), ("GFDL", False),
+                    ("", False), ("All rights reserved", False)):
+        t.need(ST.license_ok(lic) == ok, f"лицензия «{lic}»: {not ok} вместо {ok}")
+    # сценарист: заказ без описания в stock — убирается, как неизвестный кадр
+    bad = copy.deepcopy(fake.ANSWERS["script"])
+    bad["scenes"][3]["params"]["items"].append({"id": "z", "media": "stock:zz"})
+    bad["stock"] = []
+    ps = A.parse_script(bad)
+    t.need("stock:zz" not in json.dumps(ps["scenes"]), "незаказанный stock:zz остался в сценарии")
+    req = A.SCRIPT_SCHEMA["properties"]
+    t.need("stock" in req and "stock" in A.SCRIPT_SCHEMA["required"], "в схеме сценария нет stock")
+    t.need("КАДРЫ ИЗ ФОТОБАНКА" in A.SYSTEM and "тек үлкендермен" in A.SYSTEM and "«сен»" in A.SYSTEM,
+           "в инструкции сценариста нет автокадров или правил шага 9")
+    ST.save_key("PIXABAY_API_KEY", "")
+    db.kv_set("stock_auto", True)
+
+    def last_pid():
+        with db.conn() as cn:
+            return cn.execute("SELECT MAX(id) FROM projects").fetchone()[0]
+
+    def stock_left(p):
+        return "stock:" in json.dumps(p["script"], ensure_ascii=False) or \
+            "stock:" in json.dumps(p["messages"][-1], ensure_ascii=False)
+
+    # А. без ключа Pixabay — Wikimedia: CC BY-SA пропущен, взят CC BY, подпись автора — в описании
+    net.queue[:] = [fake.answer(_stock_script())]
+    k_tg, k_cl, k_st = len(net.tg), len(net.claude), len(net.stock)
+    pid = svc.new_project("Неге киімге тікенек жабысады?")
+    p = db.get(pid or last_pid())
+    if not t.need(pid and p["stage"] == "review", f"ролик с автокадрами не дошёл до сценария ({p['stage']})"):
+        return
+    t.need(not stock_left(p), "в сценарии или переписке остался stock:…")
+    sc = p["script"]["scenes"]
+    item = next((it for it in sc[3]["params"]["items"] if it.get("id") == "f"), {})
+    m1 = media.get(item.get("media")) if isinstance(item.get("media"), int) else None
+    t.need(m1 and (m1["source"] or {}).get("site") == "Wikimedia Commons" and m1["source"]["license"] == "CC BY 4.0"
+           and m1["source"]["author"] == "Ivan Petrov", f"сцена 4: кадр не тот или без лицензии ({item}, "
+                                                        f"{(m1 or {}).get('source')})")
+    t.need(m1 and m1["info"].get("what"), "кадр из фотобанка не описан для сценариста")
+    md = sc[1].get("media") or {}
+    t.need(isinstance(md.get("id"), int) and media.get(md["id"]), f"сцена 2: фон не стал кадром медиатеки ({md})")
+    h = sc[5]["params"]["items"][0]
+    t.need("media" not in h and h.get("obj") == "icon:hook", f"сцена 6 (ничего не нашлось): не значок ({h})")
+    t.need(not any("pixabay" in u for u, _ in net.stock[k_st:]), "без ключа запросы ушли в Pixabay")
+    rep = net.find(f"🖼 #{pid}: кадры из фотобанков", k_tg)
+    t.need(rep and f"#{m1['id'] if m1 else '?'}" in rep["text"] and "не взяла" in rep["text"],
+           f"нет отчёта о кадрах ({(rep or {}).get('text', '')[:120]})")
+    t.need(net.find("ищу кадры в фотобанках", k_tg), "автору не сказали, что ищу кадры")
+    picks = [c for c in net.claude[k_cl:] if "подбираешь реальные кадры" in str(c.get("system"))]
+    t.need(len(picks) == 1, f"подбор кадров: запросов к Claude {len(picks)} вместо 1")
+    if picks:
+        imgs = [x for x in picks[0]["messages"][0]["content"] if x.get("type") == "image"]
+        t.need(len(imgs) == 2, f"раскадровок для выбора {len(imgs)} вместо 2 (третьему заказу нечего показать)")
+        fmt = (picks[0].get("output_config") or {}).get("format") or {}
+        t.need(fmt and not fake.schema_problems(fmt.get("schema")), "подбор кадров без схемы или схема вне лимитов")
+    desc, _ = PB.with_labels(p)
+    t.need("Ivan Petrov, CC BY 4.0, Wikimedia Commons" in desc, f"в описании нет подписи автора кадра: {desc[-160:]}")
+    t.need(any(r["what"] == "подбор кадров" and r["pid"] == pid for r in db.usage_since(0)), "подбор кадров не в /расходы")
+
+    # Б. /ключ pixabay — ключ сохранён, сообщение удалено, ключ скрыт; кадры и видео из Pixabay
+    key = "48213977-5f1c2b8e9d0a4b3c6e7f8a9b0"
+    sent = await E.call(t, "/ключ pixabay", M.on_text, E.text(f"/ключ pixabay {key}"), "Ключ Pixabay сохранён")
+    t.need(any(x["m"] == "deleteMessage" for x in net.tg[-6:]), "сообщение с ключом не удалено из чата")
+    t.need(ST.pixabay_key() == key and os.path.exists(E.C.KEYS_FILE), "ключ не сохранился")
+    t.need(key not in E.logbuf.mask(f"ключ {key} и https://pixabay.com/api/?key={key}&q=x"), "ключ Pixabay не скрыт")
+    leak = [x for x in net.tg if key in json.dumps(x["body"], ensure_ascii=False) and x["m"] != "deleteMessage"]
+    t.need(not leak, f"ключ ушёл в чат: {[(x['m'], x['text'][:80]) for x in leak][:2]}")
+    net.queue[:] = [fake.answer(_stock_script())]
+    k_st = len(net.stock)
+    pid2 = svc.new_project("Тікенек пен липучка")
+    p2 = db.get(pid2 or last_pid())
+    sc = p2["script"]["scenes"]
+    m2 = media.get(sc[1].get("media", {}).get("id")) if isinstance((sc[1].get("media") or {}).get("id"), int) else None
+    t.need(m2 and m2["kind"] == "video" and m2["path"].endswith(".mp4") and m2["source"]["site"] == "Pixabay",
+           f"сцена 2: видео из Pixabay не взято ({(m2 or {}).get('source')})")
+    t.need(any("pixabay.com/api/videos" in u for u, _ in net.stock[k_st:]), "видео не искали в Pixabay")
+    t.need(not stock_left(p2), "stock:… остался (Pixabay)")
+    t.need("video_author_1 / Pixabay" in PB.with_labels(p2)[0], "в описании нет автора видео с Pixabay")
+    # «другой кадр»: тот же заказ на правке — показанные раньше кадры не предлагаются снова
+    it4 = next(it for it in sc[3]["params"]["items"] if it.get("id") == "f")
+    first_src = media.get(it4["media"])["source"]["src"]
+    redo = copy.deepcopy(p2["script"])
+    for it in redo["scenes"][3]["params"]["items"]:
+        if it.get("id") == "f":
+            it["media"] = "stock:s1"
+    redo["stock"] = [_stock_script()["stock"][0]]
+    net.queue[:] = [fake.answer(redo)]
+    svc.revise(pid2, "сцена 4 — другой кадр", "preview")
+    E.drain_renders()
+    p2 = db.get(pid2)
+    it4 = next(it for it in p2["script"]["scenes"][3]["params"]["items"] if it.get("id") == "f")
+    m3 = media.get(it4.get("media")) if isinstance(it4.get("media"), int) else None
+    t.need(m3 and m3["source"]["src"] != first_src, f"«другой кадр» вернул тот же кадр ({(m3 or {}).get('source')})")
+    t.need(not stock_left(p2), "stock:… остался после правки")
+
+    # В. /автокадры выкл — фотобанки не трогаем, вместо кадров значки
+    await E.call(t, "/автокадры выкл", M.on_text, E.text("/автокадры выкл"), "выключены")
+    net.queue[:] = [fake.answer(_stock_script())]
+    k_st, k_tg = len(net.stock), len(net.tg)
+    pid3 = svc.new_project("Без автокадров")
+    p3 = db.get(pid3 or last_pid())
+    t.need(len(net.stock) == k_st, "автокадры выключены, а запросы к фотобанкам были")
+    t.need(not stock_left(p3) and "media" not in p3["script"]["scenes"][1], "выключено: кадр-заказ не убран")
+    rep = net.find(f"🖼 #{pid3}", k_tg)
+    t.need(rep and "выключены" in rep["text"], "выключено: автору не сказано, почему значки")
+    await E.call(t, "/автокадры", M.on_text, E.text("/автокадры"), "включены")
+
+    # Г. фотобанки не отвечают — ролик всё равно готов, значки вместо кадров, без падения
+    net.stock_down = True
+    net.queue[:] = [fake.answer(_stock_script())]
+    k_tg = len(net.tg)
+    try:
+        pid4 = svc.new_project("Фотобанки упали")
+        p4 = db.get(pid4 or last_pid())
+        t.need(p4["stage"] == "review" and not stock_left(p4), f"фотобанки упали: этап {p4['stage']}")
+        rep = net.find(f"🖼 #{p4['id']}", k_tg)
+        t.need(rep and "не взяла" in rep["text"], "фотобанки упали: нет отчёта")
+    finally:
+        net.stock_down = False
+    # /ключ без ключа, плохой ключ, удаление
+    await E.call(t, "/ключ", M.on_text, E.text("/ключ"), "ключ есть ✅")
+    await E.call(t, "/ключ pixabay x", M.on_text, E.text("/ключ pixabay x"), "Пример")
+    await E.call(t, "/ключ pixabay удалить", M.on_text, E.text("/ключ pixabay удалить"), "удалён")
+    t.need(not ST.pixabay_key(), "ключ не удалился")
+    net.queue.clear()
+    t.note(f"кадров из фотобанков в медиатеке: {sum(1 for m in media.recent(200) if m.get('source'))}, "
+           f"запросов к фотобанкам {len(net.stock)}")
 
 
 # ================= 5. правки: текст фраз и голос сохраняются =================
