@@ -301,6 +301,7 @@ class Net:
         self.files = {}         # file_id → путь к файлу (getFile и скачивание)
         self.raise_on = {}      # file_id → текст ошибки сети при скачивании (с адресом, как у requests)
         self.reject = {}        # метод Telegram → описание отказа
+        self.fail_next = {}     # метод Telegram → [(код, описание)] — отказать столько раз, потом как обычно
         self.sheet = FakeSheet()
         self.unknown = []       # запросы на неизвестные адреса
         self.stock = []         # запросы к фотобанкам (адрес, параметры)
@@ -411,6 +412,9 @@ class Net:
         rec = {"m": method, "body": body, "text": str(body.get("text") or body.get("caption") or ""), "id": None}
         with self.lock:
             self.tg.append(rec)
+        if self.fail_next.get(method):           # одноразовые сбои: (код, описание) по очереди
+            code, desc = self.fail_next[method].pop(0)
+            return code, {"ok": False, "error_code": code, "description": desc}
         if method in self.reject:
             return 400, {"ok": False, "description": self.reject[method]}
         why = tg_refuses(method, body)

@@ -3,6 +3,7 @@
 `ui` — объект с методом send(text, buttons=None) -> message_id,
 где buttons = [[(текст, данные), ...], ...].
 """
+import contextlib
 import json
 import logging
 import os
@@ -38,10 +39,24 @@ def approved_buttons(pid):
               [("📷 Кадры", f"a|shots|{pid}"), ("⏳ Позже (/запись)", f"a|later|{pid}")])
 
 
+class RenderQueue(queue.Queue):
+    """Очередь сборки: превью — впереди финалов (превью 1–3 минуты, его ждут сейчас; финал — 10–25 минут)."""
+
+    def _put(self, item):
+        if len(item) > 1 and item[1] == "preview":
+            for i, it in enumerate(self.queue):
+                if len(it) > 1 and it[1] != "preview":
+                    self.queue.insert(i, item)
+                    return
+        self.queue.append(item)
+
+
 class Service:
     def __init__(self, ui):
         self.ui = ui
-        self.renders = queue.Queue()
+        self.renders = RenderQueue()
+        self.tasks = {}              # что бот делает прямо сейчас (сценарий, правка…) — «Применить» ждёт
+        self._sleep = time.sleep     # паузы между повторами отправки (автотесты подменяют)
         self.queued = set()          # (pid, kind) уже в очереди — второй раз не ставим
         self.active = None           # что собирается прямо сейчас
         self.lock = threading.RLock()
@@ -58,6 +73,64 @@ class Service:
         # запись после перезапуска сама не продолжается: просьба фразы осталась выше «🟢 Бот запущен».
         # /запись покажет, какую фразу записывать (и не начнёт другой ролик, пока собирается видео)
         db.kv_set("session", None)
+        self._recover()
+
+    def _recover(self):
+        """После перезапуска: оборванные сценарии — отменить с кнопкой «заново», присланные кадры — дописать."""
+        for p in db.list_stage("writing"):
+            db.update(p["id"], stage="cancelled")
+            try:
+                sheets.set_status(p["row"], "Идея")
+            except Exception as e:
+                log.warning("tracker: %s", e)
+            self.ui.send(f"⚠️ #{p['id']} «{p['topic']}»: сценарий не дописался — бот перезапускался. "
+                         "Ролик отменён, тема вернулась в идеи.", kb([("🔁 Написать заново", f"a|rewrite|{p['id']}")]))
+        new, done = db.inbox_list("new"), db.inbox_list("done")
+        stuck = [x for x in new if (x["tries"] or 0) >= 2]   # дважды обрывал работу — не мучаем бота третий раз
+        for x in stuck:
+            db.inbox_del(x["id"])
+        new = [x for x in new if x not in stuck]
+        for x in new:
+            self.media_q.put((x["kind"], x["file_id"], x["ext"], x["caption"] or "", x["reply_to"], x["msg_id"],
+                              x["id"]))
+        self.media_batch += [x["mid"] for x in done if x["mid"] and media.get(x["mid"])]
+        if new or done or stuck:
+            self.ui.send("📷 После перезапуска: " + ", ".join(
+                t for t in ((f"дописываю присланные кадры ({len(new)})" if new else ""),
+                            (f"пришлю сводку по уже описанным ({len(done)})" if done and not new else ""),
+                            (f"{len(stuck)} кадр(а) пропустила — дважды обрывали работу, пришли их ещё раз"
+                             if stuck else "")) if t) + ".")
+            if done and not new:
+                self._flush_media()
+
+    @contextlib.contextmanager
+    def _task(self, what):
+        """Работа, во время которой не перезапускаться («Применить», /откат, /обновить ждут её конца)."""
+        self.tasks[what] = self.tasks.get(what, 0) + 1
+        try:
+            yield
+        finally:
+            self.tasks[what] -= 1
+            if self.tasks[what] <= 0:
+                self.tasks.pop(what, None)
+
+    def busy_text(self):
+        """Что сейчас нельзя прерывать перезапуском ('' — ничего)."""
+        if self.renders.unfinished_tasks > 0:
+            return "собирается видео"
+        if self.tasks:
+            return next(iter(self.tasks))
+        if self.media_q.unfinished_tasks > 0 or self.media_batch:
+            return "описываю присланные кадры"
+        return ""
+
+    def rewrite(self, pid):
+        """«🔁 Написать заново» — тема оборванного сценария (и её урок, если был)."""
+        p = db.get(pid)
+        if not p:
+            return
+        les = curriculum.of(pid)
+        self.new_project(p["topic"], p["row"], lesson=(les["key"], les["n"]) if les else None)
 
     # ---------------- СЦЕНАРИИ ----------------
     def new_project(self, topic, row=None, quiet=False, lesson=None):
@@ -74,6 +147,10 @@ class Service:
             tag = f"\n📚 {curriculum.label(*lesson)}"
         if not quiet:
             self.ui.send(f"🐆 Зерек пишет сценарий #{pid} «{topic}»… (около минуты){tag}")
+        with self._task(f"Зерек пишет сценарий #{pid}"):
+            return self._write_new(pid, topic, row, lesson)
+
+    def _write_new(self, pid, topic, row, lesson):
         try:
             with agent.purpose(pid=pid):
                 script, msgs = agent.write_script(topic, lesson=curriculum.of(pid) if lesson else None)
@@ -157,6 +234,10 @@ class Service:
 
     def revise(self, pid, request, mode="script", auto=False):
         """Правка ответом. mode: 'script' — на сценарий, 'preview'/'video' — правка анимации."""
+        with self._task(f"правлю #{pid}"):
+            return self._revise(pid, request, mode, auto)
+
+    def _revise(self, pid, request, mode="script", auto=False):
         p = db.get(pid)
         if p and p["stage"] == "rendering":
             self.ui.send(f"⏳ #{pid} сейчас собирается. Дождись видео и ответь на него.")
@@ -658,15 +739,42 @@ class Service:
             # превью не отправляет видео само: сначала его проверит контролёр (и автопилот, если включён)
             return {"title": title, "chat_id": "", "quality": "draft", "music": music,
                     "quiet": True, "scenes": scenes, "media_files": files}
-        return {"title": title, "chat_id": C.TELEGRAM_CHAT_ID, "quality": "final", "scenes": scenes,
-                "media_files": files, "music": music,
-                "caption": f"✅ #{pid} «{title}» — финал 1080p.\n"
-                           "🎨 Правка анимации — ответь на это видео текстом (голос сохранится).",
-                "reply_markup": {"inline_keyboard": [
+        # финал завод тоже не отправляет: отправляет бот — с таймаутом, повторами и сжатием больше 48 МБ
+        return {"title": title, "chat_id": "", "quality": "final", "quiet": True, "scenes": scenes,
+                "media_files": files, "music": music}
+
+    def _final_msg(self, pid, title):
+        """Подпись и кнопки под финальным видео."""
+        return (f"✅ #{pid} «{title}» — финал 1080p.\n"
+                "🎨 Правка анимации — ответь на это видео текстом (голос сохранится).",
+                {"inline_keyboard": [
                     [{"text": "📤 Публикация", "callback_data": f"a|pubpack|{pid}"},
                      {"text": "📷 Кадры", "callback_data": f"a|shots|{pid}"}],
                     [{"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{pid}"},
-                     {"text": "✅ Опубликовано", "callback_data": f"a|pub|{pid}"}]]}}
+                     {"text": "✅ Опубликовано", "callback_data": f"a|pub|{pid}"}]]})
+
+    def build_timeout(self, p, preview):
+        """Сколько ждать завод, с: по длине ролика (голос или текст), с запасом на 2 слабых ядра сервера."""
+        secs, voices = 0.0, list(p["voices"] or [])
+        for i, sc in enumerate(p["script"]["scenes"]):
+            v = voices[i] if i < len(voices) else None
+            if not preview and v and v.get("duration"):
+                secs += float(v["duration"])
+            else:
+                secs += 0.45 * len(str(sc.get("voice", "")).split()) + 1
+            secs += 0.4                                        # переход
+        t = 300 + secs * 10 if preview else 600 + secs * 30
+        return int(max(600, min(1500, t)) if preview else max(1200, min(3600, t)))
+
+    def _factory_cmd(self, job_path, limit):
+        """Завод с пониженным приоритетом (бот отвечает, пока идёт сборка) и с жёстким пределом времени:
+        timeout убивает всю группу процессов (manim, ffmpeg), а не только python."""
+        cmd = [sys.executable, "-m", "factory.render", job_path]
+        if shutil.which("timeout"):
+            cmd = ["timeout", "--kill-after=30", str(int(limit))] + cmd
+        if shutil.which("nice"):
+            cmd = ["nice", "-n", "10"] + cmd
+        return cmd
 
     def music_for(self, p):
         """Музыка ролика: выбранная по умолчанию (/музыка) или настроение, которое выбрал сценарист."""
@@ -696,8 +804,8 @@ class Service:
                 self.render(pid, kind, auto_round)
             except Exception as e:
                 log.error("сборка #%s (%s) упала:\n%s", pid, kind, traceback.format_exc())
-                why = ("сборка шла дольше 30 минут и остановлена" if isinstance(e, subprocess.TimeoutExpired)
-                       else f"{type(e).__name__}: {e}")
+                why = (f"сборка шла дольше {int(e.timeout or 1800) // 60} минут и остановлена"
+                       if isinstance(e, subprocess.TimeoutExpired) else f"{type(e).__name__}: {e}")
                 again = None
                 if kind == "final" and (db.get(pid) or {}).get("stage") == "rendering":
                     db.update(pid, stage="voiced")    # иначе ролик навсегда «на сборке»: ни пересборки, ни правок
@@ -732,7 +840,9 @@ class Service:
         self.renders.put((pid, "preview", auto_round))
         if quiet:
             return
-        wait = self.renders.qsize() - 1
+        with self.renders.mutex:
+            wait = next((i for i, it in enumerate(self.renders.queue) if it[0] == pid and it[1] == "preview"), 0)
+        wait += 1 if self.active else 0
         rounds = self.autopilot_rounds()
         self.ui.send(f"👀 Собираю превью #{pid} без голоса (1–3 минуты"
                      + (f", перед ним в очереди: {wait}" if wait > 0 else "") + ")…"
@@ -757,15 +867,20 @@ class Service:
         json.dump(self._job(p, preview), open(job_path, "w", encoding="utf-8"), ensure_ascii=False)
         out = os.path.join(work, "preview.mp4") if preview else os.path.join(C.VIDEOS_DIR, f"{pid}.mp4")
         env = dict(os.environ, VIDEO_OUT=out, BUILD_DIR=os.path.join(work, "b"))
+        limit = self.build_timeout(p, preview)
         t0 = time.time()
         try:
-            r = subprocess.run([sys.executable, "-m", "factory.render", job_path], cwd=C.ROOT, env=env,
-                               capture_output=True, text=True, timeout=1800)
+            r = subprocess.run(self._factory_cmd(job_path, limit), cwd=C.ROOT, env=env,
+                               capture_output=True, text=True, timeout=limit + 90)
         except subprocess.TimeoutExpired as e:
             dec = lambda x: x.decode("utf-8", "replace") if isinstance(x, bytes) else (x or "")
             logbuf.save_build(pid, kind, False, dec(e.stdout), dec(e.stderr), time.time() - t0,
-                              note="Остановлено: дольше 30 минут.")
+                              note=f"Остановлено: дольше {limit // 60} мин.")
             raise
+        if r.returncode in (124, 137) and time.time() - t0 >= limit - 5:      # остановил timeout
+            logbuf.save_build(pid, kind, False, r.stdout, r.stderr, time.time() - t0,
+                              note=f"Остановлено: дольше {limit // 60} мин.")
+            raise subprocess.TimeoutExpired(cmd="factory.render", timeout=limit)
         m = re.search(r"TG_MSG_ID=(\d+)", r.stdout or "")
         ok = r.returncode == 0 and os.path.exists(out)
         logbuf.save_build(pid, kind, ok, r.stdout, r.stderr, time.time() - t0)
@@ -785,7 +900,14 @@ class Service:
                                 "Соберу заново, как только запишешь фразу."))
                 shutil.rmtree(work, ignore_errors=True)
                 return
-            db.update(pid, stage="ready", video=out, **({"video_msg_id": int(m.group(1))} if m else {}))
+            vmid = int(m.group(1)) if m else None
+            if not vmid:                       # отправляет бот: таймаут, повторы, больше 48 МБ — пережать
+                cap, markup = self._final_msg(pid, p["script"]["title"])
+                vmid = self._send_video(out, cap, markup, name=f"gylym-{pid}.mp4")
+                if not vmid:
+                    self.ui.send(f"⚠️ #{pid}: видео собрано, но в Telegram не ушло ({self.last_send_error[:200]}). "
+                                 "Оно сохранено на сервере.", kb([("📨 Отправить ещё раз", f"a|resend|{pid}")]))
+            db.update(pid, stage="ready", video=out, **({"video_msg_id": vmid} if vmid else {}))
             media.mark_used(media.ids_in_script(p["script"]), pid)
             self.check_video(pid, out, job_done, kind, warnings)
             shutil.rmtree(work, ignore_errors=True)
@@ -816,21 +938,76 @@ class Service:
             db.kv_set("missing_objects", have[-40:])
         return w
 
-    def _send_video(self, path, caption, markup=None):
+    TG_LIMIT = 48 * 1000 * 1000        # Telegram принимает от бота видео до 50 МБ — с запасом
+    SEND_WAITS = (10, 30)              # паузы между попытками отправки, с
+    last_send_error = ""
+
+    def _shrink(self, path):
+        """Видео больше 48 МБ → пережать (сначала качество, потом 720p). Возвращает путь (или исходный)."""
+        out = path
+        for i, vf in enumerate(("", "scale=-2:1280,")):
+            dst = os.path.splitext(path)[0] + f"_tg{i}.mp4"
+            dur = max(1.0, review.duration(path))
+            kbps = max(1500, int(self.TG_LIMIT * 8 * 0.9 / dur / 1000) - 160)
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-vf", vf + "format=yuv420p",
+                                "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbps}k",
+                                "-maxrate", f"{kbps}k", "-bufsize", f"{kbps * 2}k",
+                                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", dst],
+                               capture_output=True, text=True, timeout=1200)
+            if r.returncode == 0 and os.path.exists(dst):
+                out = dst
+                if os.path.getsize(dst) <= self.TG_LIMIT:
+                    break
+        return out
+
+    def _send_video(self, path, caption, markup=None, name="preview.mp4"):
+        """sendVideo с таймаутом и повторами (сеть, 429, 5xx). Больше 48 МБ — пережать. → message_id или None
+        (причина — self.last_send_error)."""
         import requests
+        self.last_send_error = ""
+        try:
+            if os.path.getsize(path) > self.TG_LIMIT:
+                log.warning("видео %s — %.0f МБ, пережимаю для Telegram", path, os.path.getsize(path) / 1e6)
+                path = self._shrink(path)
+        except Exception as e:
+            log.warning("пережать видео: %s", e)
         data = {"chat_id": C.TELEGRAM_CHAT_ID, "caption": caption[:1000], "supports_streaming": "true"}
         if markup:
             data["reply_markup"] = json.dumps(markup)
-        try:
-            with open(path, "rb") as f:
-                r = requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendVideo", data=data,
-                                  files={"video": ("preview.mp4", f)}, timeout=180).json()
-            if r.get("ok"):
-                return r["result"]["message_id"]
-            log.warning("sendVideo: %s", r.get("description"))
-        except Exception as e:
-            log.warning("sendVideo: %s", e)
+        for attempt in range(len(self.SEND_WAITS) + 1):
+            retry = True
+            try:
+                with open(path, "rb") as f:
+                    r = requests.post(f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}/sendVideo", data=data,
+                                      files={"video": (name, f)}, timeout=(20, 600)).json()
+                if r.get("ok"):
+                    return r["result"]["message_id"]
+                self.last_send_error = str(r.get("description") or "Telegram не принял")
+                code = int(r.get("error_code") or 0)
+                retry = code == 429 or code >= 500
+            except Exception as e:
+                self.last_send_error = str(e)
+            log.warning("sendVideo (попытка %d): %s", attempt + 1, self.last_send_error)
+            if not retry or attempt >= len(self.SEND_WAITS):
+                break
+            self._sleep(self.SEND_WAITS[attempt])
         return None
+
+    def resend(self, pid):
+        """«📨 Отправить ещё раз» — готовое видео с сервера в чат."""
+        p = db.get(pid)
+        if not p or not p.get("video") or not os.path.exists(p["video"]):
+            self.ui.send(f"⚠️ #{pid}: видео на сервере нет — «🔁 Собрать ещё раз».",
+                         kb([("🔁 Собрать ещё раз", f"a|rebuild|{pid}")]) if p and p["stage"] in ("voiced", "ready")
+                         else None)
+            return
+        cap, markup = self._final_msg(pid, p["script"]["title"])
+        vmid = self._send_video(p["video"], cap, markup, name=f"gylym-{pid}.mp4")
+        if vmid:
+            db.update(pid, video_msg_id=vmid)
+        else:
+            self.ui.send(f"⚠️ #{pid}: снова не ушло ({self.last_send_error[:200]}).",
+                         kb([("📨 Отправить ещё раз", f"a|resend|{pid}")]))
 
     def after_preview(self, pid, video, job_path, warnings, rnd=0):
         """Превью собрано: контролёр смотрит; автопилот исправляет важное сам; автору — готовый результат."""
@@ -1061,7 +1238,8 @@ class Service:
             self.ui.send(f"⚠️ Файл {size / 1e6:.0f} МБ — Telegram не даёт боту скачать больше 20 МБ.\n"
                          "Видео: обрежь до 5–15 секунд или отправь обычным видео (не файлом) — Telegram его сожмёт.")
             return
-        self.media_q.put((kind, file_id, ext, caption or "", reply_to, msg_id))
+        iid = db.inbox_add(kind, file_id, ext, caption or "", reply_to, msg_id)   # переживёт перезапуск
+        self.media_q.put((kind, file_id, ext, caption or "", reply_to, msg_id, iid))
 
     # какие кадры стоят за сообщением: ответ на него текстом = подпись/поправка автора к кадрам
     def _remember_msg(self, msg_id, ids):
@@ -1106,10 +1284,13 @@ class Service:
         import time as _t
         while True:
             item = self.media_q.get()
+            iid = item[6] if len(item) > 6 else None
             try:
+                db.inbox_tried(iid)
                 self._media_one(*item)
             except Exception as e:
                 log.error("кадр не сохранился:\n%s", traceback.format_exc())
+                db.inbox_del(iid)
                 self.ui.send(f"⚠️ Кадр не сохранился: {e}\nПодробно: /лог")
             finally:
                 self.media_q.task_done()
@@ -1118,7 +1299,7 @@ class Service:
                 if self.media_q.empty():
                     self._flush_media()
 
-    def _media_one(self, kind, file_id, ext, caption, reply_to, msg_id=None):
+    def _media_one(self, kind, file_id, ext, caption, reply_to, msg_id=None, iid=None):
         try:
             m = media.ingest(file_id, kind, ext, caption)
         except Exception as e:
@@ -1140,13 +1321,16 @@ class Service:
         self._remember_msg(msg_id, [m["id"]])          # ответ на своё же видео текстом — тоже подпись
         ask = db.kv_get(f"shot_ask_{reply_to}") if reply_to else None
         if ask:
+            db.inbox_del(iid)
             self._attach_shot(ask["pid"], ask["scene"], m)
             return
         if reply_to:
             p, _ = db.by_any_msg(reply_to)
             if p:
+                db.inbox_del(iid)
                 self._attach_shot(p["id"], None, m)
                 return
+        db.inbox_set(iid, state="done", mid=m["id"])      # в медиатеке; сводка — после пачки (или после перезапуска)
         self.media_batch.append(m["id"])
 
     def describe_again(self, ids, head="📷 Описала:", note=False):
@@ -1199,6 +1383,7 @@ class Service:
                            "\n\nНе так понял кадр — ответь на это сообщение, что на нём. "
                            "Зерек подхватит эти кадры, когда тема подойдёт. Или сразу:", rows)
         self._remember_msg(mid, ids)
+        db.inbox_del(mids=ids)                 # сводка ушла — из «входящих» убираем
 
     def media_list(self, arg=""):
         parts = arg.split()

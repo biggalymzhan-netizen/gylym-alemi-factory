@@ -37,6 +37,11 @@ CREATE TABLE IF NOT EXISTS usage (
   cost REAL, stop TEXT
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+CREATE TABLE IF NOT EXISTS inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT, file_id TEXT, ext TEXT, caption TEXT, reply_to INTEGER, msg_id INTEGER,
+  created REAL, tries INTEGER DEFAULT 0, state TEXT DEFAULT 'new', mid INTEGER
+);
 """
 
 
@@ -143,3 +148,38 @@ def usage_add(model, what, pid, inp, out, cache_read, cache_write, cost, stop=""
 def usage_since(ts):
     with conn() as c:
         return [dict(r) for r in c.execute("SELECT * FROM usage WHERE ts>=? ORDER BY id", (ts,))]
+
+
+# ---------------- входящие кадры (шаг 5): переживают перезапуск ----------------
+# state: new — ещё не в медиатеке; done — в медиатеке (mid), ждёт сводки «📷 В медиатеке». После сводки — удаляется.
+def inbox_add(kind, file_id, ext, caption, reply_to, msg_id):
+    with conn() as c:
+        return c.execute("INSERT INTO inbox(kind,file_id,ext,caption,reply_to,msg_id,created) VALUES(?,?,?,?,?,?,?)",
+                         (kind, file_id, ext, caption, reply_to, msg_id, time.time())).lastrowid
+
+
+def inbox_set(iid, **kw):
+    if not iid:
+        return
+    sets = ", ".join(f"{k}=?" for k in kw)
+    with conn() as c:
+        c.execute(f"UPDATE inbox SET {sets} WHERE id=?", list(kw.values()) + [iid])
+
+
+def inbox_tried(iid):
+    if iid:
+        with conn() as c:
+            c.execute("UPDATE inbox SET tries=tries+1 WHERE id=?", (iid,))
+
+
+def inbox_del(iid=None, mids=None):
+    with conn() as c:
+        if iid:
+            c.execute("DELETE FROM inbox WHERE id=?", (iid,))
+        for m in mids or []:
+            c.execute("DELETE FROM inbox WHERE state='done' AND mid=?", (m,))
+
+
+def inbox_list(state):
+    with conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM inbox WHERE state=? ORDER BY id", (state,))]

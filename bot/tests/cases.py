@@ -73,6 +73,7 @@ class Env:
         self.svc = M.svc
         self.waits = []                       # паузы agent между повторами — без настоящего ожидания
         agent._sleep = self.waits.append
+        self.svc._sleep = self.waits.append
         self.seq = itertools.count(1)
         self.chat = int(C.TELEGRAM_CHAT_ID or 777000)
         import types
@@ -968,6 +969,163 @@ async def t13_stock(t, E):
     net.queue.clear()
     t.note(f"кадров из фотобанков в медиатеке: {sum(1 for m in media.recent(200) if m.get('source'))}, "
            f"запросов к фотобанкам {len(net.stock)}")
+
+
+# ================= 14. сборка и очереди переживают сбои и перезапуск =================
+async def t14_resilience(t, E):
+    M, svc, db, net, media = E.M, E.svc, E.db, E.net, E.media
+    import bot.service as S
+    E.drain_renders()
+    # а) превью — впереди финалов, между собой по порядку
+    q = S.RenderQueue()
+    for it in ((1, "final"), (2, "final"), (3, "preview", 0), (4, "final"), (5, "preview", 1)):
+        q.put(it)
+    order = [q.get_nowait()[0] for _ in range(5)]
+    t.need(order == [3, 5, 1, 2, 4], f"очередь сборки: {order} вместо [3, 5, 1, 2, 4]")
+    # б) предел времени по длине ролика; завод — с nice и timeout (убивает всю группу процессов)
+    pid = E.mk("ready", voiced=True, video=True)
+    p = db.get(pid)
+    tp, tf = svc.build_timeout(p, True), svc.build_timeout(p, False)
+    t.need(600 <= tp <= 1500 and 1200 <= tf <= 3600 and tf > tp, f"пределы сборки: превью {tp} с, финал {tf} с")
+    long = dict(p, voices=[{"file_id": "v", "duration": 60}] * len(p["script"]["scenes"]))
+    t.need(svc.build_timeout(long, False) == 3600, "длинный ролик: предел не 60 мин")
+    cmd = svc._factory_cmd("job.json", tf)
+    if shutil.which("timeout") and shutil.which("nice"):
+        t.need(cmd[:3] == ["nice", "-n", "10"] and "timeout" in cmd and str(tf) in cmd, f"команда завода: {cmd[:7]}")
+
+    real_run = S.subprocess.run
+
+    def factory(code=0, tg=False):
+        def run(args, cwd=None, env=None, **kw):
+            if code == 0:
+                shutil.copy(os.path.join(fake.MEDIA, "clip.mp4"), env["VIDEO_OUT"])
+            return subprocess.CompletedProcess(args, code, f"TG_MSG_ID={next(net.ids)}\n" if tg else "OK\n", "")
+        return run
+
+    svc_review = svc.__dict__.get("_review")
+    svc._review = lambda *x, **k: copy.deepcopy(fake.ANSWERS["review"])
+    try:
+        # в) финал отправляет бот: подпись, кнопки, номер сообщения для правок ответом
+        db.update(pid, stage="voiced", video_msg_id=None)
+        S.subprocess.run = factory()
+        k = len(net.tg)
+        svc.render(pid, "final")
+        p = db.get(pid)
+        vid = next((x for x in net.tg[k:] if x["m"] == "sendVideo"), None)
+        t.need(vid and "финал 1080p" in vid["text"] and "a|pubpack" in str(vid["body"].get("reply_markup")),
+               "финал: бот не отправил видео с подписью и кнопками")
+        t.need(p["stage"] == "ready" and vid and p["video_msg_id"] == vid["id"], "финал: номер сообщения не сохранён")
+        # г) Telegram сбоит (429, 502) → пауза и повтор → дошло
+        db.update(pid, stage="voiced")
+        net.fail_next["sendVideo"] = [(429, "Too Many Requests: retry after 5"), (502, "Bad Gateway")]
+        kw_, k = len(E.waits), len(net.tg)
+        svc.render(pid, "final")
+        t.need(db.get(pid)["video_msg_id"] == next((x["id"] for x in reversed(net.tg) if x["m"] == "sendVideo"), -1)
+               and len(E.waits) - kw_ == 2, f"сбои Telegram: повторов {len(E.waits) - kw_}, видео не дошло")
+        # д) Telegram не принял (400) — без повторов, видео на сервере, кнопка «📨 Отправить ещё раз»
+        db.update(pid, stage="voiced")
+        net.fail_next["sendVideo"] = [(400, "Bad Request: file is too big")]
+        kw_, k = len(E.waits), len(net.tg)
+        svc.render(pid, "final")
+        p = db.get(pid)
+        warn = net.find("в Telegram не ушло", k)
+        t.need(warn and f"a|resend|{pid}" in str(warn["body"].get("reply_markup")) and p["stage"] == "ready"
+               and os.path.exists(p["video"]) and len(E.waits) == kw_, "отказ Telegram: нет кнопки или лишние повторы")
+        sent = await E.call(t, "📨 Отправить ещё раз", M.on_button, E.button(f"a|resend|{pid}"), quiet=True)
+        last = next((x for x in reversed(net.tg) if x["m"] == "sendVideo"), None)
+        t.need(last and db.get(pid)["video_msg_id"] == last["id"], "«📨 Отправить ещё раз» не отправило видео")
+        # е) больше 48 МБ — пережать перед отправкой
+        shrunk = []
+        svc._shrink = lambda path: shrunk.append(path) or path
+        svc.TG_LIMIT = 1000
+        try:
+            svc._send_video(p["video"], "тест", name="t.mp4")
+        finally:
+            svc.__dict__.pop("_shrink", None)
+            svc.__dict__.pop("TG_LIMIT", None)
+        t.need(shrunk, "видео больше лимита Telegram не пережато")
+        # ж) завод не уложился в предел → «сборка шла дольше N минут», ролик не «на сборке» навсегда
+        db.update(pid, stage="voiced")
+        S.subprocess.run = factory(code=124)
+        svc.build_timeout = lambda p_, pr: 0
+        try:
+            svc.render(pid, "final")
+            t.bad("предел времени: исключения нет")
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            svc.__dict__.pop("build_timeout", None)
+    finally:
+        S.subprocess.run = real_run
+        if svc_review is None:
+            svc.__dict__.pop("_review", None)
+        net.fail_next.clear()
+    # е2) настоящее пережатие ffmpeg (вне заглушки завода)
+    src = _copy_tmp(media, "clip.mp4")
+    small = svc._shrink(src)
+    t.need(small != src and os.path.exists(small) and media.probe(small)[0], "пережатие ffmpeg не дало видео")
+    # з) «Применить», /откат и /обновить ждут любую работу, а не только сборку
+    E.drain_renders()
+    with open(M.UPDATE_ZIP, "wb") as f:
+        f.write(b"PK")
+    k = len(net.tg)
+    with svc._task("Зерек пишет сценарий #77"):
+        M.do_apply()
+        M.do_rollback()
+    t.need(net.find("Сейчас: Зерек пишет сценарий #77", k) and net.find("откат когда закончу", k),
+           "«Применить»/откат не ждут сценарий")
+    svc.media_batch.append(1)
+    t.need(M.busy() == "описываю присланные кадры", f"кадры в работе не видны: «{M.busy()}»")
+    svc.media_batch.clear()
+    t.need(M.busy() == "", f"бот свободен, а busy: «{M.busy()}»")
+    os.remove(M.UPDATE_ZIP)
+    # и) перезапуск: оборванный сценарий — отменён с «🔁 Написать заново»; присланные кадры — дописываются
+    wr = db.create("Оборванная тема", None)
+    db.update(wr, stage="writing")
+    net.add_file("photo1", os.path.join(fake.MEDIA, "photo.jpg"))
+    m_done = media.store(_copy_tmp(media, "photo.jpg"), "photo", ".jpg", "уже описан")
+    i_new = db.inbox_add("photo", "photo1", ".jpg", "метель", None, 4242)
+    i_done = db.inbox_add("photo", "x", ".jpg", "", None, None)
+    db.inbox_set(i_done, state="done", mid=m_done["id"])
+    i_stuck = db.inbox_add("photo", "bad", ".jpg", "", None, None)
+    db.inbox_tried(i_stuck)
+    db.inbox_tried(i_stuck)
+    real_start = threading.Thread.start
+    threading.Thread.start = lambda self_: None
+    k = len(net.tg)
+    try:
+        s2 = S.Service(svc.ui)
+    finally:
+        threading.Thread.start = real_start
+    t.need(db.get(wr)["stage"] == "cancelled", "после перезапуска сценарий остался «writing»")
+    w = net.find(f"#{wr} «Оборванная тема»: сценарий не дописался", k)
+    t.need(w and f"a|rewrite|{wr}" in str(w["body"].get("reply_markup")), "нет сообщения с «🔁 Написать заново»")
+    t.need(net.find("После перезапуска: дописываю присланные кадры (1)", k), "нет сообщения о кадрах после перезапуска")
+    items = list(s2.media_q.queue)
+    t.need(len(items) == 1 and items[0][6] == i_new, f"в очереди кадров после перезапуска: {items}")
+    t.need(not [x for x in db.inbox_list("new") if x["id"] == i_stuck], "кадр, дважды обрывавший работу, не убран")
+    E.svc_media = s2
+    while not s2.media_q.empty():                       # как фоновый поток нового сервиса
+        it = s2.media_q.get_nowait()
+        s2._media_one(*it)
+        s2.media_q.task_done()
+    s2._flush_media()
+    summ = net.find("📷 В медиатеке (2)", k)
+    t.need(summ and f"#{m_done['id']} " in summ["text"], "сводка после перезапуска без уже описанного кадра")
+    t.need(not db.inbox_list("new") and not db.inbox_list("done"), "входящие после сводки не очищены")
+    net.queue[:] = [fake.answer(fake.ANSWERS["script"])]
+    await E.call(t, "🔁 Написать заново", M.on_button, E.button(f"a|rewrite|{wr}"), "🎬 #")
+    with db.conn() as cn:
+        last = db.get(cn.execute("SELECT MAX(id) FROM projects").fetchone()[0])
+    t.need(last["topic"] == "Оборванная тема" and last["stage"] == "review", "«Написать заново» не написал сценарий")
+    net.queue.clear()
+    t.note(f"превью до {tp // 60} мин, финал до {tf // 60} мин; Telegram: повтор, отказ, пережатие; перезапуск")
+
+
+def _copy_tmp(media, name):
+    dst = os.path.join(media.MEDIA_DIR, f"tmp_test_{name}")
+    shutil.copy(os.path.join(fake.MEDIA, name), dst)
+    return dst
 
 
 # ================= 5. правки: текст фраз и голос сохраняются =================

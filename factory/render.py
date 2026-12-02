@@ -21,22 +21,38 @@ TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 def tg_api(method, data=None, files=None):
     url = f"https://api.telegram.org/bot{TOKEN}/{method}"
     if files:
-        cmd = ["curl", "-s", "-X", "POST", url]
+        # с пределом времени и повторами (раньше curl мог висеть без конца)
+        cmd = ["curl", "-s", "-X", "POST", "--max-time", "600", "--retry", "2", "--retry-delay", "10", url]
         for k, v in (data or {}).items():
             cmd += ["--form-string", f"{k}={v}"]
         for k, path in files.items():
             cmd += ["-F", f"{k}=@{path}"]
-        out = subprocess.run(cmd, capture_output=True, text=True).stdout
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=1900).stdout
         return json.loads(out or "{}")
     body = urllib.parse.urlencode(data or {}).encode()
     with urllib.request.urlopen(url, data=body, timeout=60) as r:
         return json.loads(r.read().decode())
 
 
-def tg_download(file_id, dst):
-    info = tg_api("getFile", {"file_id": file_id})
-    path = info["result"]["file_path"]
-    urllib.request.urlretrieve(f"https://api.telegram.org/file/bot{TOKEN}/{path}", dst)
+def tg_download(file_id, dst, tries=3):
+    """Голос из Telegram: с таймаутом и повторами (раньше без таймаута — сборка могла зависнуть на скачивании)."""
+    import time
+    for attempt in range(tries):
+        try:
+            info = tg_api("getFile", {"file_id": file_id})
+            path = info["result"]["file_path"]
+            with urllib.request.urlopen(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=120) as r, \
+                    open(dst, "wb") as f:
+                while True:
+                    chunk = r.read(1 << 16)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            return
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(5 * (attempt + 1))
 
 
 def tg_message(chat_id, text):

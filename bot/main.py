@@ -385,8 +385,12 @@ UPDATE_ZIP = os.path.join(C.DATA, "update.zip")
 
 
 def busy():
-    """Не перезапускаться посреди сборки видео."""
-    return svc.renders.unfinished_tasks > 0
+    """Что сейчас нельзя прерывать перезапуском: сборка, сценарий, правка, кадры ('' — можно)."""
+    return svc.busy_text()
+
+
+def _after(b):
+    return "после неё" if b == "собирается видео" else "когда закончу"
 
 
 async def on_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -444,8 +448,10 @@ def do_apply():
     if not os.path.exists(UPDATE_ZIP):
         ui.send("Архив не найден — перешли его ещё раз.")
         return
-    if busy():
-        ui.send("⏳ Сейчас собирается видео. Нажми «Применить» ещё раз, когда оно придёт.",
+    b = busy()
+    if b:
+        ui.send("⏳ Сейчас собирается видео. Нажми «Применить» ещё раз, когда оно придёт." if b == "собирается видео"
+                else f"⏳ Сейчас: {b}. Нажми «Применить» ещё раз, когда закончу (обычно 1–2 минуты).",
                 [[("✅ Применить", "a|apply|0")]])
         return
     ui.send("⏳ Проверяю ещё раз на копии и применяю (" +
@@ -486,8 +492,9 @@ def send_log_file():
 
 
 def do_rollback(target=None):
-    if busy():
-        ui.send("⏳ Сейчас собирается видео — откат после неё.")
+    b = busy()
+    if b:
+        ui.send(f"⏳ Сейчас {b} — откат {_after(b)}.")
         return
     try:
         v, push, changed = selfupdate.rollback(target)
@@ -518,8 +525,9 @@ def do_tests():
 
 
 def do_pull():
-    if busy():
-        ui.send("⏳ Сейчас собирается видео — обновлюсь после неё. Повтори /обновить позже.")
+    b = busy()
+    if b:
+        ui.send(f"⏳ Сейчас {b} — обновлюсь {_after(b)}. Повтори /обновить позже.")
         return
     try:
         changed, note = selfupdate.pull()
@@ -602,6 +610,10 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.redo_list, pid)
     elif act == "rebuild":
         await run(svc.rebuild, pid)
+    elif act == "resend":                      # финал собран, но в Telegram не ушёл
+        await run(svc.resend, pid)
+    elif act == "rewrite":                     # сценарий оборвался при перезапуске
+        await run(svc.rewrite, pid)
     elif act == "meta":
         await run(svc.meta, pid)
     elif act == "pub":
