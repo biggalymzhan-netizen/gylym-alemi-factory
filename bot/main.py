@@ -34,6 +34,7 @@ HELP = """🐆 Ғылым әлемі — команды
 /бағдарлама — 📚 темы по школьной программе: класс → раздел → урок → 3 вопроса из жизни → сценарий
   (/бағдарлама 19 — сразу урок 19; свой вопрос — ответь на сообщение с вопросами)
 /shorts Тема — один сценарий по теме
+/сборник — 📼 длинное видео 16:9 по уроку из его готовых Shorts (+ вступление, связки, итог, викторина)
 /пакет 7 — сценарии пачкой из идей трекера
 /запись — записать голос: по одному ролику (фразы → видео → правки → «🎙 Следующий ролик»)
 /стоп — пауза записи
@@ -42,7 +43,8 @@ HELP = """🐆 Ғылым әлемі — команды
 Идеи:
 /план 30 — контент-план по школьной программе
 /список — идеи в очереди
-Просто текст — добавлю тему в трекер и проверю конкурентов
+Просто текст — добавлю тему в трекер: спрос и идея визуала по похожим роликам (YouTube, без мусора)
+«✨ Өз тақырыбым» (под /start) — своя тема не из учебника: ответом на сообщение — сразу сценарий
 
 Правка сценария — ответь (reply) на сообщение со сценарием.
 👀 Превью — посмотреть анимацию без голоса (кнопка под сценарием).
@@ -208,7 +210,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cmd = text.split()[0].lower().split("@")[0] if text.startswith("/") else ""
 
     if cmd in ("/start", "/help", "/помощь"):
-        ui.send(HELP, [[("📚 Бағдарлама", "a|cur|")]])
+        ui.send(HELP, [[("📚 Бағдарлама", "a|cur|"), ("✨ Өз тақырыбым", "a|owntopic|0")]])
+    elif cmd in ("/сборник", "/compilation", "/сборка"):
+        await run(svc.compilation_menu, text.split(None, 1)[1] if len(text.split()) > 1 else "")
     elif cmd in ("/ключ", "/key", "/keys"):
         arg = text.split(None, 1)[1] if len(text.split()) > 1 else ""
         if len(arg.split()) > 1:               # в сообщении ключ — убираем его из чата
@@ -317,6 +321,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ui.send("Не знаю такую команду. /help")
     elif msg.reply_to_message and msg.reply_to_message.message_id == db.kv_get("look_msg_id"):
         await run(svc.look_change, text)
+    elif msg.reply_to_message and svc.own_topic_ask(msg.reply_to_message.message_id):
+        await run(svc.new_project, text)
     elif msg.reply_to_message and svc.lesson_ask(msg.reply_to_message.message_id):
         await run(svc.program_own, msg.reply_to_message.message_id, text)
     elif msg.reply_to_message and svc.shot_ask(msg.reply_to_message.message_id):
@@ -649,6 +655,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await run(svc.scheduled, pid, p[3])
+    elif act == "comp" and len(p) > 3 and p[3].isdigit():   # 📼 сборник по уроку
+        await run(svc.comp_start, p[2], int(p[3]))
+    elif act == "complink":
+        await run(svc.comp_link, pid)
+    elif act == "owntopic":                     # ✨ Өз тақырыбым — своя тема
+        svc.own_topic()
     elif act == "cur":                          # 📚 Бағдарлама: класс/предмет → разделы
         if len(p) > 2 and p[2]:
             await run(svc.program_book, p[2])
@@ -668,7 +680,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 MENU = [("help", "Все команды"), ("program", "📚 Темы по школьной программе"),
-        ("shorts", "Сценарий по теме: /shorts Тема"), ("media", "Медиатека: фото и видео"),
+        ("shorts", "Сценарий по теме: /shorts Тема"), ("compilation", "📼 Сборник по уроку (16:9)"), ("media", "Медиатека: фото и видео"),
         ("schedule", "Расписание публикаций"), ("music", "Музыка роликов"), ("memo", "Как снимать для канала"),
         ("youtube", "Заявка на автопубликацию"), ("plan", "Контент-план: /plan 30"),
         ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос (по одному ролику)"), ("stop", "Пауза записи"),
@@ -698,6 +710,10 @@ async def weekly(ctx: ContextTypes.DEFAULT_TYPE):
     await run(svc.weekly)
 
 
+async def daily(ctx: ContextTypes.DEFAULT_TYPE):
+    await run(svc.daily)
+
+
 def build_app():
     """Сервис и все обработчики — как при запуске. Отдельно от main(), чтобы проба обновления (bot/guard.py)
     проверяла ровно то же самое на копии базы."""
@@ -713,6 +729,7 @@ def build_app():
     app.add_handler(CallbackQueryHandler(on_button))
     tz = zoneinfo.ZoneInfo(C.TIMEZONE)
     app.job_queue.run_daily(weekly, time=datetime.time(9, 0, tzinfo=tz), days=(1,))  # понедельник
+    app.job_queue.run_daily(daily, time=datetime.time(3, 30, tzinfo=tz))             # каждую ночь: копия, уборка
     return app
 
 

@@ -194,11 +194,35 @@ def schema_problems(schema):
     return probs
 
 
+def _script_in(text):
+    """Сценарий из сообщения «Текущий сценарий (JSON): {…}» (правка анимации сценами)."""
+    m = re.search(r"Текущий сценарий \(JSON\):\n(\{.*?\})\n\n", text, re.S)
+    try:
+        return json.loads(m.group(1)) if m else None
+    except ValueError:
+        return None
+
+
 def auto_answer(payload):
     """Ответ «по смыслу» запроса — для команд, где важен не сам ответ, а что бот с ним справляется."""
     system = str(payload.get("system") or "")
     last = (payload.get("messages") or [{}])[-1].get("content")
     last = last if isinstance(last, str) else ""
+    if "Верни ТОЛЬКО изменённые сцены" in last and payload.get("output_config"):   # правка анимации сценами
+        s = _script_in(last)
+        if s:
+            sc = copy.deepcopy(s["scenes"][0])
+            sc.setdefault("params", {})["emotion"] = "surprised"
+            sc["params"] = json.dumps(sc["params"], ensure_ascii=False)
+            return answer({"changed": [dict(sc, n=1)], "missing": [], "look_request": "", "stock": [],
+                           "note": "Тест: удивление Зерека в сцене 1"})
+    if "сценарист детского научного" in system and "СБОРНИК урока" in last:     # сборник: ровно K связок
+        k = int(re.search(r"РОВНО (\d+) сцен", last).group(1))
+        base = ANSWERS["script"]["scenes"]
+        scenes = [dict(copy.deepcopy(base[i % (len(base) - 1)]), voice=f"Тест: фраза сборника {i + 1}.")
+                  for i in range(k - 1)] + [copy.deepcopy(base[-1])]
+        return answer(dict(copy.deepcopy(ANSWERS["script"]), title="Тест: сборник урока",
+                           youtube_title="Дыбыс туралы бәрі", scenes=scenes))
     if "сценарист детского научного" in system:
         s = _last_script(payload)
         if s is None or "Правка" not in last:
@@ -221,6 +245,10 @@ def auto_answer(payload):
         return answer({"shots": ANSWERS["shots"]})
     if "выбирать темы по школьной программе" in system:     # 📚 Бағдарлама: 3 вопроса по уроку
         return answer(ANSWERS["lesson_q_more"] if "уже были" in last else ANSWERS["lesson_q"])
+    if "отбираешь референсы на YouTube" in system:          # поиск роликов: каратэ и не-детское — мимо
+        found = re.findall(r"^(\d+)\. «([^»]*)»", last, re.M)
+        keep = [int(n) for n, title in found if not re.search(r"karate|prank|horror", title, re.I)]
+        return answer({"keep": keep, "visual": ["Опыт с фонариком и игрушкой на столе"] if keep else []})
     if "подбираешь реальные кадры из бесплатных фотобанков" in system:   # автокадры: берём первый кандидат
         refs = re.findall(r"Заказ ([a-z0-9_-]+)", json.dumps(payload.get("messages"), ensure_ascii=False))
         return answer({"picks": [{"ref": r, "pick": 1, "why": "Тест: честно показывает"} for r in refs]})
@@ -228,6 +256,13 @@ def auto_answer(payload):
         props = (((payload.get("output_config") or {}).get("format") or {}).get("schema") or {}).get("properties", {})
         return answer({"score": 4, "reason": "Тест: понятный вопрос ребёнка"} if "score" in props else {"text": "test"})
     return text("{}")
+
+
+# ---------------- YouTube: похожие ролики (id → название, канал, просмотры) ----------------
+YT = {"yt1": ("Why are shadows short at noon? Science for kids", "SciKids", 350000),
+      "yt2": ("Shadow experiment with a flashlight", "Home Lab", 120000),
+      "yt3": ("Karate kids training — best kicks", "Judo & Karate Club", 900000),
+      "yt4": ("How shadows work | science", "Learn Bright", 48000)}
 
 
 # ---------------- Telegram отклоняет — как настоящий ----------------
@@ -305,6 +340,7 @@ class Net:
         self.sheet = FakeSheet()
         self.unknown = []       # запросы на неизвестные адреса
         self.stock = []         # запросы к фотобанкам (адрес, параметры)
+        self.yt = []            # поисковые запросы к YouTube
         self.stock_down = False  # True — фотобанки «не отвечают»
         self.ids = itertools.count(5000)
         self.lock = threading.Lock()
@@ -342,10 +378,15 @@ class Net:
         if host == "generativelanguage.googleapis.com":
             return 200, {"candidates": [{"content": {"parts": [{"text": "Тест: Оценка: 4"}]}}]}
         if host == "www.googleapis.com" and "/youtube/v3/search" in url:
-            return 200, {"items": [{"id": {"videoId": "test123"}}]}
+            with self.lock:
+                self.yt.append(dict(body or {}))
+            return 200, {"items": [{"id": {"videoId": v}} for v in YT]}
         if host == "www.googleapis.com" and "/youtube/v3/videos" in url:
-            return 200, {"items": [{"id": "test123", "snippet": {"channelTitle": "Тест-канал"},
-                                    "statistics": {"viewCount": "1234"}}]}
+            ids = str((body or {}).get("id") or "").split(",")
+            return 200, {"items": [{"id": v, "snippet": {"channelTitle": YT[v][1], "title": YT[v][0],
+                                                          "description": "test"},
+                                    "statistics": {"viewCount": str(YT[v][2])}, "status": {"madeForKids": True}}
+                                   for v in ids if v in YT]}
         self.unknown.append(url)
         return None, f"тест: сеть выключена ({host})"
 

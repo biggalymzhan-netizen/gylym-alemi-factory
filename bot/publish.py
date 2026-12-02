@@ -84,21 +84,27 @@ def package(p, day):
     """Текст пакета (HTML: значения в <code> копируются одним нажатием)."""
     s = p["script"] or {}
     title = s.get("youtube_title") or s.get("title", "")
-    if "#shorts" not in title.lower():
+    comp = db.kv_get(f"comp_{p['id']}")               # сборник 16:9 — не Shorts
+    if comp:
+        title = title.replace("#shorts", "").replace("#Shorts", "").strip()
+    elif "#shorts" not in title.lower():
         title = (title + " #shorts").strip()
     desc, playlist = with_labels(p)
     tags = ", ".join(s.get("tags", []))
     e = html.escape
     return (f"📤 <b>#{p['id']} «{e(s.get('title', ''))}» → YouTube</b>\n"
             f"🗓 Дата: <b>{human(day)}, {PUB_HOUR}:00</b> (Астана)\n\n"
-            "1️⃣ Видео — в сообщении выше: ⋯ → «Сохранить в галерею».\n"
-            "2️⃣ YouTube → ➕ → «Загрузить видео» → выбери ролик.\n"
+            + ("1️⃣ Видео — по ссылке «⬇️ Полное качество» (сообщение о готовом сборнике) → скачать на телефон.\n"
+               if comp else "1️⃣ Видео — в сообщении выше: ⋯ → «Сохранить в галерею».\n")
+            + "2️⃣ YouTube → ➕ → «Загрузить видео» → выбери ролик.\n"
             f"3️⃣ Название (нажми — скопируется):\n<code>{e(title)}</code>\n\n"
             f"4️⃣ Описание:\n<code>{e(desc)}</code>\n\n"
             "5️⃣ Аудитория → «Да, это видео для детей».\n"
             + (f"📚 Плейлист → «{e(playlist)}» (нет такого — «Создать плейлист» с этим названием).\n" if playlist else "")
             + f"6️⃣ Видимость → «Запланировать» → {day.day} {MONTHS[day.month - 1]}, {PUB_HOUR}:00 → «Загрузить».\n\n"
             + (f"Теги (по желанию, в YouTube Studio):\n<code>{e(tags)}</code>\n\n" if tags else "")
+            + ("🔗 После публикации: YouTube Studio → каждый Shorts урока → «Связанное видео» → этот выпуск "
+               "(зритель Shorts перейдёт на сборник).\n\n" if comp else "")
             + "Поставила — нажми «✅ Запланировала».")
 
 
@@ -108,9 +114,21 @@ def with_labels(p):
     s = p.get("script") or {}
     desc = str(s.get("description", "")).strip()
     playlist = ""
+    comp = db.kv_get(f"comp_{p['id']}")
+    if comp:                                            # сборник: метка урока, таймкоды, плейлист предмета
+        if comp.get("label") and comp["label"] not in desc:
+            desc = f"📚 {comp['label']}\n" + desc
+        if comp.get("timecodes"):
+            desc += "\n\n" + comp["timecodes"]
+        try:
+            from . import curriculum
+            b = curriculum.book(comp["key"])
+            playlist = f"{b['subject']} · {b['grade']}-сынып" if b else ""
+        except Exception:
+            pass
     try:
         from . import curriculum
-        les = curriculum.of(p["id"])
+        les = None if comp else curriculum.of(p["id"])
         if les and les.get("label"):
             if les["label"] not in desc:
                 desc = f"📚 {les['label']}\n" + desc

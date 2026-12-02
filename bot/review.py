@@ -167,7 +167,7 @@ def _review_system():
 Максимум 3 важных замечания."""
 
 
-def ai_review(video, script, tech):
+def ai_review(video, script, tech, focus=None):
     with tempfile.TemporaryDirectory() as tmp:
         png = contact_sheet(video, os.path.join(tmp, "sheet.png"))
         b64 = base64.b64encode(open(png, "rb").read()).decode()
@@ -176,11 +176,14 @@ def ai_review(video, script, tech):
     tech_txt = "\n".join(f"- сцена {s}: {t}" if s else f"- {t}" for s, t in tech) or "нет"
     content = [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
-        {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"},
+        {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"
+         + (f"\n\nАвтопилот только что исправил сцены {', '.join(map(str, focus))}: проверь их внимательно; "
+            "остальные уже проверены — там отмечай только грубое (важно)." if focus else "")},
     ]
     msgs = [{"role": "user", "content": content}]
     # ответ — JSON строго по схеме (structured outputs); повторы при сбоях и обрыве — в agent
-    raw = agent.call_claude_json(msgs, system=_review_system(), max_tokens=8000, schema=REVIEW_SCHEMA, what="контролёр")
+    raw = agent.call_claude_json(msgs, system=_review_system(), max_tokens=8000, schema=REVIEW_SCHEMA, what="контролёр",
+                                 cache=True)
     return _normalize(raw)
 
 
@@ -243,7 +246,7 @@ def _parse_json(text):
         raise ValueError(f"{e.msg}, символ {e.pos}") from None
 
 
-def review(video, script, job=None, use_ai=True, warnings=None):
+def review(video, script, job=None, use_ai=True, warnings=None, focus=None):
     """Полная проверка. Возвращает dict: verdict, summary, issues[{scene, problem, fix}].
     warnings — что завод не понял при сборке (из warnings.json)."""
     tech = tech_checks(video, job)
@@ -253,7 +256,7 @@ def review(video, script, job=None, use_ai=True, warnings=None):
     res = {"verdict": "ok", "summary": "", "issues": []}
     if use_ai:
         try:
-            res = ai_review(video, script, tech)
+            res = ai_review(video, script, tech, focus)
         except Exception as e:
             logging.getLogger("review").warning("ai_review: %s", e)
             res = {"verdict": "fix" if tech else "ok", "summary": "", "issues": [], "ai_failed": str(e)[:150]}

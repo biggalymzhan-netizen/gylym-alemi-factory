@@ -247,6 +247,10 @@ def apply(zip_path, note=""):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with z.open(n) as src, open(dst, "wb") as f:
                 shutil.copyfileobj(src, f)
+    lock = os.path.join(C.DATA, "requirements-lock.txt")     # точные версии библиотек сервера (шаг 7) — на GitHub
+    if os.path.exists(lock):
+        shutil.copy(lock, os.path.join(C.ROOT, "bot", "requirements-lock.txt"))
+        files = list(files) + (["bot/requirements-lock.txt"] if "bot/requirements-lock.txt" not in files else [])
     _git("add", "--", *files)
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=C.ROOT).returncode == 0:
         return files, "Изменений нет — эти файлы уже стоят.", False

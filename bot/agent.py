@@ -160,6 +160,8 @@ SYSTEM = SYSTEM_TPL.replace("%CAPS%", CAPS).replace("%EMOTIONS%", ", ".join(EMOT
 
 
 MODELS = {"sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+HAIKU = "claude-haiku-5-5"            # мелкие задачи: /вид, идеи кадров, вопросы по уроку, отсев референсов (шаг 6)
+ANIM_MODEL = __import__("os").environ.get("ANIM_MODEL", MODELS["sonnet"])   # правки анимации и автопилот
 
 
 def script_model():
@@ -205,9 +207,10 @@ def purpose(what=None, pid=None):
         _ctx.what, _ctx.pid = old
 
 
-# цены за 1 млн токенов: вход, выход (с размышлениями), чтение кэша, запись кэша (5 мин) — platform.claude.com
-PRICES = {"fable": (8, 40, 0.20, 10), "opus": (4, 20, 0.20, 5), "sonnet": (2, 10, 0.10, 2.5),
-          "haiku": (0.10, 0.50, 0.01, 0.125)}
+# цены за 1 млн токенов: вход, выход (с размышлениями), чтение кэша, запись кэша 5 мин, запись кэша 1 ч
+# — platform.claude.com/docs/en/about-claude/pricing
+PRICES = {"fable": (8, 40, 0.20, 10, 16), "opus": (4, 20, 0.20, 5, 8), "sonnet": (2, 10, 0.10, 2.5, 4),
+          "haiku": (0.10, 0.50, 0.01, 0.125, 0.20)}
 
 
 def cost(model, u):
@@ -215,9 +218,11 @@ def cost(model, u):
     p = PRICES[fam]
     if fam == "haiku" and (u.get("input_tokens", 0) + u.get("cache_read_input_tokens", 0)
                            + u.get("cache_creation_input_tokens", 0)) > 100000:
-        p = (0.50, 2.50, 0.05, 0.625)           # у Haiku длинные запросы дороже
+        p = (0.50, 2.50, 0.05, 0.625, 1.0)      # у Haiku длинные запросы дороже
+    cw = u.get("cache_creation_input_tokens", 0) or 0
+    w1h = int(((u.get("cache_creation") or {}).get("ephemeral_1h_input_tokens")) or 0)
     return (u.get("input_tokens", 0) * p[0] + u.get("output_tokens", 0) * p[1]
-            + u.get("cache_read_input_tokens", 0) * p[2] + u.get("cache_creation_input_tokens", 0) * p[3]) / 1e6
+            + u.get("cache_read_input_tokens", 0) * p[2] + (cw - w1h) * p[3] + w1h * p[4]) / 1e6
 
 
 def _record(model, what, usage=None, stop=""):
@@ -304,16 +309,26 @@ def strict(schema):
     return schema
 
 
-def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None, schema=None, what="другое"):
+def _system(text, cache):
+    """Инструкция для API. cache=True — кэш на 1 час (шаг 6): повторное чтение длинной инструкции сценариста и
+    контролёра стоит 5% цены входа, запись — 2× (окупается со второго вызова в течение часа)."""
+    if not cache:
+        return text
+    return [{"type": "text", "text": text, "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
+
+
+def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None, schema=None, what="другое", cache=False):
     """Ответ — JSON строго по схеме (structured outputs: Claude не может вернуть сломанный JSON).
     Вторая линия — если API не принял схему или ответ всё-таки не разобрать: разбор текста и одна повторная просьба."""
     global _format_ok
-    payload = {"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages}
+    payload = {"model": model or C.AGENT_MODEL, "max_tokens": max_tokens, "system": _system(system, cache),
+               "messages": messages}
     if schema and _format_ok:
         payload["output_config"] = {"format": {"type": "json_schema", "schema": strict(schema)}}
     else:
-        payload["system"] = system + ("\n\nОТВЕТ — ТОЛЬКО валидный JSON без текста вокруг и без markdown"
-                                      + (": " + json.dumps(strict(schema), ensure_ascii=False) if schema else "."))
+        payload["system"] = _system(system + ("\n\nОТВЕТ — ТОЛЬКО валидный JSON без текста вокруг и без markdown"
+                                              + (": " + json.dumps(strict(schema), ensure_ascii=False) if schema
+                                                 else ".")), cache)
     try:
         data = _ask(payload, what)
     except ClaudeError as e:
@@ -323,7 +338,7 @@ def call_claude_json(messages, system=SYSTEM, max_tokens=8000, model=None, schem
             raise
         _format_ok = False           # API не принял схему: дальше по-старому, причина — в /лог
         log.warning("structured outputs не приняты (%s) — дальше JSON разбираю из текста", str(e)[:200])
-        return call_claude_json(messages, system, max_tokens, model, schema, what)
+        return call_claude_json(messages, system, max_tokens, model, schema, what, cache)
     text = _text(data)
     try:
         return json.loads(text)
@@ -363,19 +378,25 @@ RETRY_JSON = ("Ответ должен быть ТОЛЬКО валидным JS
               "непонятен — всё равно напиши лучший сценарий и отметь это в missing.")
 
 
+def model_for(what):
+    """Шаг 6: Fable/Opus (/модель) — только первый сценарий и правки текста; анимация и автопилот — Sonnet."""
+    return ANIM_MODEL if what in ("правка анимации", "автопилот") else script_model()
+
+
 def ask_script(messages, what="сценарий"):
     """Сценарий от агента: JSON по схеме SCRIPT_SCHEMA; если в нём нет сцен или params не разобрать —
     одна повторная попытка."""
-    obj = call_claude_json(messages, system=system(), model=script_model(), schema=SCRIPT_SCHEMA,
-                           max_tokens=16000, what=what)
+    obj = call_claude_json(messages, system=system(), model=model_for(what), schema=SCRIPT_SCHEMA,
+                           max_tokens=16000, what=what, cache=True)
     try:
         return parse_script(decode_script(obj))
     except (ValueError, json.JSONDecodeError) as e:
         log.warning("сценарий не разобран (%s) — прошу ещё раз", e)
         retry = list(messages) + [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:6000] or "…"},
                                   {"role": "user", "content": f"{RETRY_JSON} (Ошибка: {e})"}]
-        return parse_script(decode_script(call_claude_json(retry, system=system(), model=script_model(),
-                                                           schema=SCRIPT_SCHEMA, max_tokens=16000, what=what)))
+        return parse_script(decode_script(call_claude_json(retry, system=system(), model=model_for(what),
+                                                           schema=SCRIPT_SCHEMA, max_tokens=16000, what=what,
+                                                           cache=True)))
 
 
 def _unwrap(obj, key):
@@ -630,15 +651,48 @@ def media_block(ids=None):
     return head + cat
 
 
-def write_script(topic, media_ids=None, lesson=None):
+def write_script(topic, media_ids=None, lesson=None, hint=""):
     """lesson — {"label": "4-сынып · Жаратылыстану · 19-сабақ", "title": "Көлеңкені өзгертуге бола ма?"} (📚 Бағдарлама)."""
     note = ""
     if lesson:
         note = (f"\nТема из школьной программы: {lesson.get('label', '')} «{lesson.get('title', '')}». "
                 "Учебник — только компас: отвечай на вопрос через жизнь ребёнка, не пересказывай учебник.")
+    if hint:
+        note += "\nКак эту тему наглядно показывают в похожих роликах (для вдохновения, не копируй): " + hint
     messages = [{"role": "user", "content": f"Напиши сценарий Shorts на тему: «{topic}»" + note + media_block(media_ids)
                  + good_examples()}]
     script = ask_script(messages, "сценарий")
+    messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
+    return script, messages
+
+
+def write_compilation(label, lesson_title, shorts_text, n):
+    """Сценарий СБОРНИКА урока (шаг 11): только связующие фразы, ровно compilation.expected(n) сцен по порядку."""
+    from . import compilation as CP
+    k = CP.expected(n)
+    s0 = 2 + n
+    req = (f"Это НЕ Shorts, а СБОРНИК урока «{lesson_title}» ({label}) — длинное видео 16:9 из {n} готовых Shorts этого "
+           "урока. Напиши ТОЛЬКО новые связующие фразы, которые автор запишет голосом (ролики уже есть, их текст ниже). "
+           f"В scenes — строго по порядку и РОВНО {k} сцен:\n"
+           "1) вступление Зерека: о чём урок и какие вопросы разберём (template hook);\n"
+           f"2–{1 + n}) связка перед каждым Shorts, по порядку: «Келесі сұрақ!» и сам вопрос по-новому, 1 фраза;\n"
+           f"{s0}–{s0 + 1}) итог: 3–4 главные мысли урока простыми словами (для домашки), 2 сцены;\n"
+           f"{s0 + 2}–{s0 + 5}) викторина по материалу роликов: вопрос 1, ответ 1, вопрос 2, ответ 2; после каждого "
+           "вопроса будет пауза «Ойлан!», ответ — коротко и с похвалой;\n"
+           f"{k}) финал: подписаться и «келесі сабақта кездесеміз» (template outro).\n"
+           "youtube_title — название выпуска на казахском, до 70 символов, БЕЗ #shorts; description — 2–3 предложения "
+           "(таймкоды бот добавит сам). Картинка связок — как обычно (шаблоны и конструктор), stock — пусто.\n\n"
+           f"Shorts урока:\n{shorts_text}")
+    messages = [{"role": "user", "content": req}]
+    script = ask_script(messages, "сборник")
+    if len(script["scenes"]) != k:
+        log.warning("сборник: сцен %d вместо %d — прошу ещё раз", len(script["scenes"]), k)
+        retry = messages + [{"role": "assistant", "content": json.dumps(script, ensure_ascii=False)},
+                            {"role": "user", "content": f"Сцен {len(script['scenes'])}, а нужно РОВНО {k} в том порядке. "
+                                                        "Исправь и пришли полностью."}]
+        script = ask_script(retry, "сборник")
+        if len(script["scenes"]) != k:
+            raise ValueError(f"сценарист дал {len(script['scenes'])} фраз вместо {k}")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
 
@@ -666,19 +720,93 @@ SHOTS_SCHEMA = {"type": "object", "properties": {"shots": {"type": "array", "ite
 def shot_ideas(script):
     lines = "\n".join(f"{i + 1}. {sc['voice']}" for i, sc in enumerate(script["scenes"]))
     ans = call_claude_json([{"role": "user", "content": f"Тема: {script.get('title', '')}\nСцены:\n{lines}"}],
-                           system=SHOTS_SYSTEM, max_tokens=4000, schema=SHOTS_SCHEMA, what="идеи кадров")
+                           system=SHOTS_SYSTEM, max_tokens=4000, schema=SHOTS_SCHEMA, what="идеи кадров", model=HAIKU)
     out = ans.get("shots") if isinstance(ans, dict) else ans
     return [str(x or "") for x in (out if isinstance(out, list) else [])][:len(script["scenes"])]
 
 
-def revise(messages, request):
-    messages = list(messages) + [{"role": "user", "content": "Правка от автора канала: " + request}]
+LAST_CHANGED = threading.local()       # номера сцен, изменённых последней правкой анимации (для автопилота)
+
+
+def _trim(messages):
     messages = messages[-9:]
     while messages and messages[0]["role"] != "user":
         messages.pop(0)
-    script = ask_script(messages, "правка анимации" if request.startswith(VISUAL_PREFIX[:20]) else "правка")
+    return messages
+
+
+def revise(messages, request, script=None, remarks=()):
+    """Правка. Текст — с историей переписки, полный сценарий. Анимация (VISUAL_PREFIX) при известном script — шаг 6:
+    Claude получает текущий сценарий и прежние замечания (не всю историю) и возвращает только изменённые сцены."""
+    LAST_CHANGED.n = None
+    visual = request.startswith(VISUAL_PREFIX[:20])
+    if visual and script and script.get("scenes"):
+        try:
+            new = _patch(script, request, remarks)
+            hist = _trim(list(messages) + [{"role": "user", "content": "Правка от автора канала: " + request},
+                                           {"role": "assistant", "content": json.dumps(new, ensure_ascii=False)}])
+            return new, hist
+        except (ValueError, json.JSONDecodeError) as e:
+            log.warning("правка анимации сценами не вышла (%s) — прошу полный сценарий", e)
+    messages = _trim(list(messages) + [{"role": "user", "content": "Правка от автора канала: " + request}])
+    script = ask_script(messages, "правка анимации" if visual else "правка")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
     return script, messages
+
+
+def _patch_schema():
+    sc = json.loads(json.dumps(SCRIPT_SCHEMA["properties"]["scenes"]["items"]))
+    sc["properties"]["n"] = {"type": "integer", "description": "номер сцены, с 1"}
+    sc["required"] = ["n"] + sc["required"]
+    p = SCRIPT_SCHEMA["properties"]
+    return {"type": "object", "properties": {
+        "changed": {"type": "array", "items": sc}, "missing": p["missing"], "look_request": p["look_request"],
+        "stock": p["stock"], "note": {"type": "string"}},
+        "required": ["changed", "missing", "look_request", "stock", "note"]}
+
+
+PATCH_TAIL = ("\n\nВерни ТОЛЬКО изменённые сцены в changed: n — номер сцены (с 1), сцена целиком в том же формате "
+              "(params — строкой с JSON). Остальные сцены не присылай — они останутся как есть. Добавлять и убирать "
+              "сцены нельзя. note — что сделал, коротко по-русски.")
+
+
+def _patch(script, request, remarks=()):
+    cur = json.dumps({k: v for k, v in script.items() if k in ("title", "scenes", "music")}, ensure_ascii=False)
+    prev = ("\n\nПрежние замечания по анимации этого ролика (уже учтены, не ломай):\n"
+            + "\n".join(f"- {r[:300]}" for r in list(remarks)[-6:])) if remarks else ""
+    user = f"Текущий сценарий (JSON):\n{cur}{prev}\n\nПравка от автора канала: {request}{PATCH_TAIL}"
+    obj = call_claude_json([{"role": "user", "content": user}], system=system(), model=ANIM_MODEL,
+                           schema=_patch_schema(), max_tokens=12000, what="правка анимации", cache=True)
+    obj = _unwrap(obj, "changed") if isinstance(obj, dict) and "scenes" not in obj else obj
+    if isinstance(obj, dict) and obj.get("scenes") and "changed" not in obj:      # прислал весь сценарий — тоже годится
+        new = parse_script(decode_script(obj))
+        LAST_CHANGED.n = [i + 1 for i, (a, b) in enumerate(zip(new["scenes"], script["scenes"])) if a != b]
+        return new
+    if not isinstance(obj, dict) or not isinstance(obj.get("changed"), list):
+        raise ValueError("в ответе нет changed")
+    new = json.loads(json.dumps(script, ensure_ascii=False))
+    nums = []
+    for ch in obj["changed"]:
+        try:
+            n = int(ch.get("n"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if not 1 <= n <= len(new["scenes"]):
+            raise ValueError(f"сцены {n} нет")
+        old = new["scenes"][n - 1]
+        sc = {k: ch[k] for k in ("template", "voice", "params", "transition", "media") if ch.get(k) not in (None, "")}
+        sc.setdefault("voice", old.get("voice", ""))
+        sc.setdefault("template", old.get("template"))
+        sc.setdefault("params", "{}")
+        new["scenes"][n - 1] = sc
+        nums.append(n)
+    if not nums and obj["changed"]:
+        raise ValueError("changed без номеров сцен")
+    for k in ("missing", "look_request", "stock"):
+        new[k] = obj.get(k) or ([] if k != "look_request" else "")
+    res = parse_script(decode_script(new))
+    LAST_CHANGED.n = sorted(set(nums))
+    return res
 
 
 VISUAL_PREFIX = ("Правка по АНИМАЦИИ (что видно на экране). Текст фраз (voice) НЕ меняй, если об этом прямо не просят — "
@@ -690,7 +818,7 @@ VISUAL_PREFIX = ("Правка по АНИМАЦИИ (что видно на э�
                  "хватило. Просьба: ")
 
 
-def format_script(s, pid=None):
+def format_script(s, pid=None, note=""):
     num = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣"]
     head = f"🎬 #{pid} «{s.get('title', '')}»\n\n" if pid else f"🎬 «{s.get('title', '')}»\n\n"
     t = head
@@ -721,6 +849,8 @@ def format_script(s, pid=None):
         f"\n\n🔎 Проверка фактов:\n{s.get('fact_check', '—')}\n\n"
     if s.get("missing"):
         t += "🎨 Заводу не хватило: " + ", ".join(s["missing"][:6]) + " (/дорисовать — список)\n\n"
+    if note:
+        t += note + "\n\n"
     t += "✏️ Правка — ОТВЕТЬ на это сообщение текстом."
     return t
 

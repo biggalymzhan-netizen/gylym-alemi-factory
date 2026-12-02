@@ -98,6 +98,11 @@ fi
 say "4/7 Python-окружение (5–10 минут, это нормально)…"
 sudo -u "$USER_NAME" python3 -m venv "$DIR/.venv"
 sudo -u "$USER_NAME" "$DIR/.venv/bin/pip" install -q --upgrade pip
+# точные версии прежнего сервера (бот пишет их каждую ночь и кладёт на GitHub при обновлении) — если есть
+if [ -f "$DIR/bot/requirements-lock.txt" ]; then
+  sudo -u "$USER_NAME" "$DIR/.venv/bin/pip" install -q -r "$DIR/bot/requirements-lock.txt" \
+    || echo "  ⚠ Точные версии не встали — ставлю обычные"
+fi
 sudo -u "$USER_NAME" "$DIR/.venv/bin/pip" install -q -r "$DIR/requirements-bot.txt"
 
 say "5/7 Шрифты…"

@@ -16,7 +16,7 @@ import threading
 import time
 import traceback
 
-from . import agent, config as C, curriculum, db, ideas, logbuf, media, publish, review, sheets, stock
+from . import agent, compilation, config as C, curriculum, db, dl, ideas, logbuf, media, publish, review, sheets, stock
 from factory import look as LOOK
 
 LOOK_FILE = os.path.join(C.DATA, "look.json")
@@ -151,15 +151,24 @@ class Service:
             return self._write_new(pid, topic, row, lesson)
 
     def _write_new(self, pid, topic, row, lesson):
+        les = curriculum.of(pid) if lesson else None
         try:
             with agent.purpose(pid=pid):
-                script, msgs = agent.write_script(topic, lesson=curriculum.of(pid) if lesson else None)
+                res = ideas.research(topic, (les or {}).get("title", ""))   # референсы: спрос, идея визуала
+        except Exception as e:
+            log.warning("референсы: %s", e)
+            res = None
+        if res:
+            db.kv_set(f"research_of_{pid}", res)
+        try:
+            with agent.purpose(pid=pid):
+                script, msgs = agent.write_script(topic, lesson=les, hint=" ".join((res or {}).get("visual") or []))
         except Exception as e:
             db.update(pid, stage="cancelled")
             self.ui.send(f"⚠️ #{pid}: агент не справился: {e}\nПодробно: /лог")
             return None
         self._stock(pid, script, msgs)
-        mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
+        mid = self.ui.send(agent.format_script(script, pid, ideas.research_text(res)), review_buttons(pid))
         db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid)
         sheets.set_status(row, "Сценарий")
         self._note_missing(script)
@@ -249,7 +258,10 @@ class Service:
         self.ui.send(f"🎨 Правлю анимацию #{pid}…" if visual else f"✏️ Переписываю #{pid}…")
         try:
             with agent.purpose(pid=pid):
-                script, msgs = agent.revise(p["messages"], (agent.VISUAL_PREFIX + request) if visual else request)
+                script, msgs = agent.revise(p["messages"], (agent.VISUAL_PREFIX + request) if visual else request,
+                                            p["script"], db.kv_get(f"remarks_{pid}", []) or [])
+            if visual:
+                db.kv_set(f"remarks_{pid}", ((db.kv_get(f"remarks_{pid}", []) or []) + [request])[-6:])
         except Exception as e:
             self.ui.send(f"⚠️ #{pid}: {e}\nПодробно: /лог")
             return
@@ -320,6 +332,156 @@ class Service:
         self.ui.send("🗓 Добавил в трекер:\n" + "\n".join(f"• {t}" for t in topics) +
                      "\n\nДальше: /пакет 7 — сценарии на неделю.")
 
+    # ---------------- СБОРНИК ПО УРОКУ (шаг 11) ----------------
+    def lesson_finished(self, key, n):
+        """Готовые Shorts урока (финал собран, файл на сервере) — по порядку создания."""
+        return [p for p in curriculum.videos(key, n) if p["stage"] in ("ready", "published") and p.get("video")
+                and os.path.exists(p["video"]) and not compilation.meta(p["id"])]
+
+    def compilation_menu(self, arg=""):
+        """/сборник — уроки, у которых есть готовые Shorts; /сборник 19 — сразу урок 19."""
+        bs = curriculum.books()
+        m = re.search(r"\d+", arg or "")
+        if m and bs:
+            self.comp_start(next(iter(bs)), int(m.group()))
+            return
+        rows, have = [], []
+        for key, b in bs.items():
+            for sec in b["sections"]:
+                for ls in sec["lessons"]:
+                    k = len(self.lesson_finished(key, ls["n"]))
+                    if k:
+                        have.append(f"{ls['n']}-сабақ — {k}")
+                    if k >= 2:
+                        rows.append([(f"📼 {ls['n']}. {ls['title']}"[:52] + f" · {k}", f"a|comp|{key}|{ls['n']}")])
+        if not rows:
+            self.ui.send("📼 Сборник по уроку — когда у урока есть готовые Shorts (минимум 2, лучше 3–4).\n"
+                         + ("Сейчас готовых: " + ", ".join(have) if have else "Готовых Shorts по урокам пока нет.")
+                         + "\nShorts по уроку — через /бағдарлама.")
+            return
+        self.ui.send("📼 Сборник по уроку: длинное видео 16:9 — вступление Зерека, связки между Shorts, итог для "
+                     "домашки и мини-викторина. Новые фразы ты запишешь голосом (≈ 10 фраз).\n"
+                     "Выбери урок (рядом — сколько готовых Shorts):", rows)
+
+    def comp_start(self, key, n):
+        b, sec, ls = curriculum.lesson(key, n)
+        if not b:
+            self.ui.send(f"📼 Урока {n} нет. /сборник — список.")
+            return
+        shorts = self.lesson_finished(key, n)[:5]
+        if len(shorts) < 2:
+            self.ui.send(f"📼 У {n}-сабақ готовых Shorts: {len(shorts)}. Для сборника нужно минимум 2 (лучше 3–4) — "
+                         "сделай ещё через /бағдарлама.")
+            return
+        label = curriculum.label(key, n)
+        pid = db.create(f"Сборник · {label} «{ls['title']}»", None)
+        compilation.save_meta(pid, {"key": key, "n": n, "shorts": [p["id"] for p in shorts], "label": label,
+                                    "title": ls["title"]})
+        self.ui.send(f"📼 Зерек пишет сценарий сборника #{pid} ({label}): {len(shorts)} Shorts + вступление, связки, "
+                     "итог, викторина… (1–2 минуты)")
+        with self._task(f"Зерек пишет сценарий сборника #{pid}"):
+            try:
+                with agent.purpose(pid=pid):
+                    script, msgs = agent.write_compilation(label, ls["title"], compilation.describe_shorts(shorts),
+                                                           len(shorts))
+            except Exception as e:
+                db.update(pid, stage="cancelled")
+                self.ui.send(f"⚠️ #{pid}: сценарий сборника не получился: {e}\nПодробно: /лог")
+                return
+            self._stock(pid, script, msgs)
+        note = (f"📼 Сборник из Shorts {', '.join('#' + str(p['id']) for p in shorts)}. Фраз для записи: "
+                f"{len(script['scenes'])} — вступление, связки «Келесі сұрақ!», итог, викторина (после вопроса — пауза "
+                "«Ойлан!»), финал. Дальше как обычно: ✅ Одобрить → 🎙 запись → видео 16:9.")
+        mid = self.ui.send(agent.format_script(script, pid, note), review_buttons(pid))
+        db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid)
+
+    def _render_compilation(self, pid):
+        """Сборник: связки — заводом (540×960), Shorts — готовые файлы; каждый кусок — в центр 16:9 с оформлением,
+        склейка, таймкоды. В Telegram — копия до 48 МБ, полное качество — временной ссылкой с сервера."""
+        p = db.get(pid)
+        meta = compilation.meta(pid)
+        shorts = [db.get(x) for x in meta["shorts"]]
+        lost = [str(x) for x, sp in zip(meta["shorts"], shorts)
+                if not sp or not sp.get("video") or not os.path.exists(sp["video"])]
+        if lost:
+            raise RuntimeError("на сервере нет видео Shorts " + ", ".join("#" + x for x in lost)
+                               + " — пересобери их («🔁 Собрать ещё раз») или сделай сборник заново")
+        need = compilation.expected(len(shorts))
+        if len(p["script"]["scenes"]) != need:
+            raise RuntimeError(f"в сценарии сборника {len(p['script']['scenes'])} фраз, а нужно {need} "
+                               "(вступление, связки, итог, викторина, финал) — «🔄 Другой вариант» или правка")
+        db.update(pid, stage="rendering")
+        work = os.path.join(C.DATA, "build", f"{pid}-comp")
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work, exist_ok=True)
+        voices = list(p["voices"] or [])
+        files = media.media_files(media.ids_in_script(p["script"]))
+        music, limit = self.music_for(p), self.build_timeout(p, True)
+        titles = [(sp["script"] or {}).get("title") or sp["topic"] for sp in shorts]
+        parts, marks, t, t0 = [], [], 0.0, time.time()
+        for k, (kind, idx, name) in enumerate(compilation.plan(len(shorts))):
+            q = ""
+            if name.endswith("-сұрақ"):
+                i = int(name.split("-")[0]) - 1
+                q, name = titles[i], f"{name}: {titles[i]}"
+            if kind == "short":
+                src = shorts[idx]["video"]
+            else:
+                scenes = ([dict(compilation.PAUSE_SCENE)] if kind == "pause"
+                          else compilation.job_scenes(p["script"], voices, idx))
+                job = {"title": f"{p['script']['title']} · {k + 1}", "chat_id": "", "quality": "draft", "quiet": True,
+                       "music": music, "scenes": scenes, "media_files": files}
+                jp = compilation.dump(job, os.path.join(work, f"job{k}.json"))
+                src = os.path.join(work, f"g{k}.mp4")
+                env = dict(os.environ, VIDEO_OUT=src, BUILD_DIR=os.path.join(work, f"b{k}"))
+                r = subprocess.run(self._factory_cmd(jp, limit), cwd=C.ROOT, env=env, capture_output=True, text=True,
+                                   timeout=limit + 90)
+                if r.returncode != 0 or not os.path.exists(src):
+                    logbuf.save_build(pid, "final", False, r.stdout, r.stderr, time.time() - t0,
+                                      note=f"Сборник: кусок {k + 1} ({name}) не собрался.")
+                    raise RuntimeError(f"кусок {k + 1} ({name}) не собрался: "
+                                       + logbuf.reason(r.stderr or r.stdout or "завод не выдал видео"))
+            bg = compilation.panel(os.path.join(work, f"bg{k}.png"), meta["label"], meta["title"],
+                                   name.split(":")[0], q, seed=k)
+            dst = compilation.to_16x9(src, bg, os.path.join(work, f"p{k}.mp4"))
+            marks.append((t, name))
+            parts.append(dst)
+            t += compilation.duration(dst)
+        final = os.path.join(C.VIDEOS_DIR, f"{pid}.mp4")
+        compilation.concat(parts, final, work)
+        logbuf.save_build(pid, "final", True, f"Сборник: {len(parts)} кусков, {compilation.ts(t)}", "",
+                          time.time() - t0)
+        if (db.get(pid) or {}).get("stage") != "rendering":     # пока собиралось — перезаписали фразу или отменили
+            self.ui.send(f"ℹ️ #{pid}: сборник собран со старым вариантом — его не смотри.")
+            shutil.rmtree(work, ignore_errors=True)
+            return
+        tc = compilation.timecodes(marks)
+        meta.update(timecodes=tc, duration=round(t, 1))
+        compilation.save_meta(pid, meta)
+        cap = (f"📼 #{pid} «{p['script']['title']}» — сборник 16:9, {compilation.ts(t)}.\n"
+               "В Telegram — копия для просмотра (больше 50 МБ бот прислать не может); полное качество — по ссылке.")
+        btns = {"inline_keyboard": [[{"text": "📤 Публикация", "callback_data": f"a|pubpack|{pid}"},
+                                     {"text": "🔁 Переозвучить фразу", "callback_data": f"a|redolist|{pid}"}]]}
+        vmid = self._send_video(final, cap, btns, name=f"sbornik-{pid}.mp4")
+        db.update(pid, stage="ready", video=final, **({"video_msg_id": vmid} if vmid else {}))
+        link = dl.link(final, f"gylym-sbornik-{pid}.mp4")
+        self.ui.send(f"📼 #{pid} готов: {compilation.ts(t)}, {os.path.getsize(final) / 1e6:.0f} МБ.\n"
+                     + (f"⬇️ Полное качество для YouTube (ссылка живёт 48 часов, открой на телефоне):\n{link}\n"
+                        if link else "⬇️ Ссылку на полное качество сделать не вышло (причина — /лог). Файл на сервере: "
+                                     f"{final} — забрать с компьютера (WinSCP, папка /opt/gylym/data/videos).\n")
+                     + f"\nТаймкоды (уже в описании пакета публикации):\n{tc}",
+                     kb([("📤 Публикация", f"a|pubpack|{pid}"), ("📨 Ссылка ещё раз", f"a|complink|{pid}")]))
+        shutil.rmtree(work, ignore_errors=True)
+
+    def comp_link(self, pid):
+        p = db.get(pid)
+        if not p or not p.get("video") or not os.path.exists(p["video"]):
+            self.ui.send(f"⚠️ #{pid}: файла сборника на сервере нет.")
+            return
+        link = dl.link(p["video"], f"gylym-sbornik-{pid}.mp4")
+        self.ui.send(f"⬇️ #{pid}, полное качество (48 часов):\n{link}" if link else
+                     f"⚠️ Ссылку сделать не вышло (/лог). Файл: {p['video']}")
+
     # ---------------- ШКОЛЬНАЯ ПРОГРАММА (📚 Бағдарлама, шаг 8) ----------------
     STAGE_RU = {"writing": "пишется", "review": "сценарий", "approved": "одобрен", "voiced": "озвучен",
                 "rendering": "собирается", "ready": "готов", "published": "опубликован"}
@@ -356,6 +518,7 @@ class Service:
                           f"a|cursec|{key}|{s['n']}")])
         if len(curriculum.books()) > 1:
             rows.append([("⬅️ Другой предмет", "a|cur|")])
+        rows.append([("✨ Өз тақырыбым — своя тема", "a|owntopic|0")])
         self.ui.send(f"📚 {curriculum.name(b)} — выбери раздел.\n"
                      "Учебник — только компас: по уроку Зерек предложит 3 неожиданных вопроса из жизни.\n"
                      "🎬N — сколько роликов по разделу уже сделано.", rows)
@@ -407,6 +570,8 @@ class Service:
         t.append("\nВыбери вопрос — Зерек напишет сценарий. Свой вопрос — ОТВЕТЬ на это сообщение текстом.")
         rows = [[(f"🎬 {i}", f"a|curq|{key}|{n}|{i - 1}") for i in range(1, len(qs) + 1)],
                 [("🔄 Другие 3", f"a|curmore|{key}|{n}"), ("⬅️ Уроки", f"a|cursec|{key}|{s['n']}")]]
+        if len(self.lesson_finished(key, n)) >= 2:
+            rows.append([("📼 Сборник урока (16:9)", f"a|comp|{key}|{n}")])
         mid = self.ui.send("\n".join(t), rows)
         if mid:
             db.kv_set(f"lesson_ask_{mid}", {"key": key, "n": n, "qs": qs})
@@ -859,6 +1024,8 @@ class Service:
         if not preview:
             if p["stage"] not in ("voiced", "rendering", "ready"):
                 return
+            if compilation.meta(pid):                 # сборник по уроку — своя сборка 16:9 (шаг 11)
+                return self._render_compilation(pid)
             db.update(pid, stage="rendering")
         work = os.path.join(C.DATA, "build", f"{pid}-{kind}")
         shutil.rmtree(work, ignore_errors=True)
@@ -1013,7 +1180,9 @@ class Service:
         """Превью собрано: контролёр смотрит; автопилот исправляет важное сам; автору — готовый результат."""
         p = db.get(pid)
         rounds = self.autopilot_rounds()
-        res = self._review(pid, video, job_path, warnings)
+        res = self._review(pid, video, job_path, warnings, focus=db.kv_get(f"focus_{pid}") if rnd else None)
+        if res is not None and not review.important(res) and not res.get("ai_failed") and db.kv_get("review_ai", True):
+            db.kv_set(f"review_ok_{pid}", self.vis_hash(db.get(pid)["script"]))   # финал с той же картинкой — без ИИ
         fixable = res is not None and any(i.get("fix") or i.get("problem") for i in review.important(res))
         if fixable and rnd < rounds and p and p["stage"] in ("review", "approved"):
             log_ = db.kv_get(f"auto_log_{pid}", []) or []
@@ -1047,7 +1216,9 @@ class Service:
         p = db.get(pid)
         try:
             with agent.purpose("автопилот", pid):
-                script, msgs = agent.revise(p["messages"], agent.VISUAL_PREFIX + request)
+                script, msgs = agent.revise(p["messages"], agent.VISUAL_PREFIX + request, p["script"],
+                                            db.kv_get(f"remarks_{pid}", []) or [])
+            db.kv_set(f"focus_{pid}", getattr(agent.LAST_CHANGED, "n", None))   # контролёр смотрит их в первую очередь
         except Exception as e:
             log.warning("autofix: %s", e)
             return False
@@ -1066,12 +1237,26 @@ class Service:
         return True
 
     # ---------------- КОНТРОЛЁР ----------------
-    def _review(self, pid, video, job_path, warnings=None):
+    @staticmethod
+    def vis_hash(script):
+        """Отпечаток картинки ролика (сцены без текста фраз): совпал с проверенным превью — финал глазами не смотрим."""
+        import hashlib
+        vis = [{k: v for k, v in sc.items() if k != "voice"} for sc in (script or {}).get("scenes", [])]
+        return hashlib.sha1(json.dumps(vis, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+    def _review(self, pid, video, job_path, warnings=None, final=False, focus=None):
         p = db.get(pid)
         try:
             job = json.load(open(job_path, encoding="utf-8")) if os.path.exists(job_path) else None
+            use_ai = db.kv_get("review_ai", True)
+            same = final and use_ai and db.kv_get(f"review_ok_{pid}") == self.vis_hash(p["script"])
             with agent.purpose(pid=pid):
-                return review.review(video, p["script"], job, use_ai=db.kv_get("review_ai", True), warnings=warnings)
+                res = review.review(video, p["script"], job, use_ai=use_ai and not same, warnings=warnings,
+                                    focus=focus)
+            if same:
+                res["summary"] = ("Картинка та же, что в проверенном превью — Claude повторно не смотрел (экономия). "
+                                  + res.get("summary", "")).strip()
+            return res
         except Exception as e:
             log.warning("review: %s", e)
             return None
@@ -1101,7 +1286,7 @@ class Service:
 
     def check_video(self, pid, video, job_path, kind, warnings=None):
         """Автопроверка готового видео: технические замеры + взгляд Claude на раскадровку."""
-        res = self._review(pid, video, job_path, warnings)
+        res = self._review(pid, video, job_path, warnings, final=kind == "final")
         if res is None:                          # проверка не сработала — следующий ролик всё равно предложить
             nxt = self.next_row(pid)
             if nxt:
@@ -1166,6 +1351,7 @@ class Service:
             "comment": {"type": "string"}}, "required": ["changes", "comment"]}
         try:
             ans = agent.call_claude_json([{"role": "user", "content": request}], system=system, max_tokens=4000,
+                                         model=agent.HAIKU,
                                          schema=schema, what="вид")
             raw = ans.get("changes") or {}
             if isinstance(raw, list):                  # [{key, value}] → {key: value}
@@ -1224,12 +1410,31 @@ class Service:
 
     # ---------------- ИДЕИ В ТРЕКЕР ----------------
     def add_idea_checked(self, topic):
+        """Свободный текст → тема в трекер + спрос и идея визуала по похожим роликам (вместо списка «топ-3»)."""
         self.ui.send(f"🔎 Проверяю тему «{topic}»…")
-        comp = ideas.competition(topic)
+        try:
+            res = ideas.research(topic)
+        except Exception as e:
+            log.warning("референсы: %s", e)
+            res = None
+        found = ideas.research_text(res) if res else ideas.competition(topic)
+        refs = "\n".join(f"• {r['title']} — {r['views']:,} просм. {r['url']}".replace(",", " ")
+                         for r in (res or {}).get("refs", []))
         rel = ideas.evaluate(topic)
-        row = sheets.add_idea(topic, rel, comp)
-        self.ui.send(f"✅ В трекере: «{topic}»\n\n{comp}\n\nОценка:\n{rel}",
-                     kb([("🎬 Сделать Shorts", f"a|new|{row}")]))
+        row = sheets.add_idea(topic, rel, (found + ("\n" + refs if refs else ""))[:1500])
+        self.ui.send(f"✅ В трекере: «{topic}»\n\n{found}" + (f"\nПохожие:\n{refs}" if refs else "")
+                     + f"\n\nОценка:\n{rel}", kb([("🎬 Сделать Shorts", f"a|new|{row}")]))
+
+    def own_topic(self):
+        """«✨ Өз тақырыбым» — своя тема (сезон, праздник, вопрос ребёнка): ответом — сразу сценарий."""
+        mid = self.ui.send("✨ Өз тақырыбым — своя тема не из учебника: вопрос ребёнка, сезон, праздник (Наурыз), "
+                           "затмение…\nОТВЕТЬ на это сообщение темой — Зерек сразу напишет сценарий "
+                           "(и посмотрит, как такое показывают в похожих роликах).")
+        if mid:
+            db.kv_set(f"own_topic_{mid}", True)
+
+    def own_topic_ask(self, msg_id):
+        return bool(msg_id and db.kv_get(f"own_topic_{msg_id}"))
 
     # ---------------- МЕДИАТЕКА (/кадры) ----------------
     def on_media(self, kind, file_id, ext, size=0, caption="", reply_to=None, msg_id=None):
@@ -1715,11 +1920,96 @@ class Service:
             return
         self.ui.send(publish.schedule_text(), kb([("📤 Пакеты для всех готовых", "a|puball|0")]))
 
+    BACKUPS = os.path.join(C.DATA, "backups")
+    KEEP_BACKUPS = 14
+
+    def daily(self):
+        """Каждую ночь (шаг 7): копия базы и вида на сервере (14 дней), уборка, список версий библиотек."""
+        import datetime
+        try:
+            os.makedirs(self.BACKUPS, exist_ok=True)
+            day = datetime.date.today().isoformat()
+            db.snapshot(os.path.join(self.BACKUPS, f"bot-{day}.db"))
+            if os.path.exists(LOOK.file_path()):
+                shutil.copy(LOOK.file_path(), os.path.join(self.BACKUPS, f"look-{day}.json"))
+            old = sorted(f for f in os.listdir(self.BACKUPS) if f.startswith("bot-"))[:-self.KEEP_BACKUPS]
+            for f in old:
+                for x in (f, f.replace("bot-", "look-").replace(".db", ".json")):
+                    try:
+                        os.remove(os.path.join(self.BACKUPS, x))
+                    except OSError:
+                        pass
+        except Exception as e:
+            log.warning("ежедневная копия базы: %s", e)
+            self.ui.send(f"⚠️ Ежедневная копия базы не сделалась: {str(e)[:300]}\nПодробно: /лог")
+        try:
+            self.tidy()
+        except Exception as e:
+            log.warning("уборка: %s", e)
+        self.freeze_libs()
+
+    def tidy(self, kv_days=90):
+        """Уборка: служебные ключи kv старше 90 дней, брошенные папки сборок и недокачанные файлы старше суток."""
+        n = db.kv_cleanup(kv_days)
+        edge = time.time() - 86400
+        gone = 0
+        build = os.path.join(C.DATA, "build")
+        for d in (os.listdir(build) if os.path.isdir(build) else []):
+            p = os.path.join(build, d)
+            if os.path.isdir(p) and os.path.getmtime(p) < edge and (not self.active or not d.startswith(
+                    f"{self.active[0]}-")):
+                shutil.rmtree(p, ignore_errors=True)
+                gone += 1
+        for f in os.listdir(media.MEDIA_DIR):
+            p = os.path.join(media.MEDIA_DIR, f)
+            if f.startswith("tmp_") and os.path.isfile(p) and os.path.getmtime(p) < edge:
+                os.remove(p)
+                gone += 1
+        if n or gone:
+            log.info("уборка: ключей %s, папок и файлов %s", n, gone)
+        return n, gone
+
+    def freeze_libs(self):
+        """Точные версии библиотек сервера → data/requirements-lock.txt (при обновлении попадает в bot/ и на GitHub —
+        переезд на новый сервер поставит те же версии)."""
+        try:
+            r = subprocess.run([sys.executable, "-m", "pip", "freeze", "--exclude-editable"], capture_output=True,
+                               text=True, timeout=120)
+            if r.returncode == 0 and r.stdout.strip():
+                with open(os.path.join(C.DATA, "requirements-lock.txt"), "w", encoding="utf-8") as f:
+                    f.write("# версии библиотек сервера (pip freeze), обновляется каждую ночь\n" + r.stdout)
+        except Exception as e:
+            log.warning("pip freeze: %s", e)
+
+    def spend_alert(self):
+        """Расходы на Claude за неделю заметно больше обычного (×1.5 и больше $3) — сказать."""
+        now = time.time()
+        rows = [r for r in db.usage_since(now - 28 * 86400) if not str(r.get("stop") or "").startswith("сбой")]
+        week = sum(r["cost"] or 0 for r in rows if r["ts"] >= now - 7 * 86400)
+        before = [sum(r["cost"] or 0 for r in rows if now - (k + 1) * 7 * 86400 <= r["ts"] < now - k * 7 * 86400)
+                  for k in (1, 2, 3)]
+        base = [x for x in before if x > 0]
+        if len(base) >= 2 and week > 3 and week > 1.5 * (sum(base) / len(base)):
+            self.ui.send(f"💰 Расходы на Claude за неделю — ${week:.2f}, это в {week / (sum(base) / len(base)):.1f} раза "
+                         f"больше обычного (≈ ${sum(base) / len(base):.2f} в неделю). На что — /расходы 7. "
+                         "Лимит в месяц ставится в console.anthropic.com → Settings → Limits.")
+            return True
+        return False
+
     def backup(self):
-        """Копия базы проектов в Telegram (раз в неделю): на случай поломки сервера. Сбой — сообщением."""
+        """Копия базы проектов в Telegram (раз в неделю и /копия): на случай поломки сервера. Сбой — сообщением.
+        База — целым снимком (sqlite backup), а не копированием файла на ходу."""
         import requests
+        import tempfile
+        tmpdir = tempfile.mkdtemp(prefix="gylym-backup-")
+        snap = os.path.join(tmpdir, "bot.db")
+        try:
+            db.snapshot(snap)
+        except Exception as e:
+            log.warning("снимок базы: %s", e)
+            snap = C.DB_PATH
         for path, name, cap in ((LOOK.file_path(), "look.json", "💾 Настройки вида (look.json)"),
-                                (C.DB_PATH, "bot.db", "💾 Резервная копия базы бота (bot.db)")):
+                                (snap, "bot.db", "💾 Резервная копия базы бота (bot.db)")):
             if name == "look.json" and not os.path.exists(path):
                 continue
             try:
@@ -1733,6 +2023,7 @@ class Service:
                 log.warning("копия %s не отправилась: %s", name, e)
                 self.ui.send(f"⚠️ Резервная копия {name} не отправилась: {str(e)[:300]}\nПовторить: /копия. "
                              "Подробно: /лог")
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
     def cleanup(self, days=30):
         """Удалить с сервера видео опубликованных роликов старше N дней (в Telegram они остаются)."""
@@ -1740,6 +2031,8 @@ class Service:
         n = 0
         for p in db.list_stage("published"):
             v = p.get("video")
+            if curriculum.of(p["id"]):           # ролик урока — нужен для сборника по уроку (шаг 11)
+                continue
             if v and os.path.exists(v) and time.time() - os.path.getmtime(v) > days * 86400:
                 os.remove(v)
                 n += 1
@@ -1748,6 +2041,10 @@ class Service:
     def weekly(self):
         self.backup()
         self.cleanup()
+        try:
+            self.spend_alert()
+        except Exception as e:
+            log.warning("расходы за неделю: %s", e)
         free = sheets.rows_with_status("Идея")
         msg = f"🗓 Новая неделя! Идей в очереди: {len(free)}."
         if len(free) < 7:

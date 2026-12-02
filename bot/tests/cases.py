@@ -11,6 +11,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -751,7 +752,9 @@ async def t12_program(t, E):
         db.kv_set(f"lesson:{key}-{n}", None)
     # меню → раздел 5 → урок 19: ⭐, вопросы Claude, кнопки
     sent = await E.call(t, "/бағдарлама", M.on_text, E.text("/бағдарлама"), "выбери раздел")
-    t.need(sent and len(markup(sent[-1])) == 8, "разделов-кнопок не 8")
+    rows_ = markup(sent[-1]) if sent else []
+    t.need(sum(1 for r in rows_ if r[0].startswith("a|cursec|")) == 8, "разделов-кнопок не 8")
+    t.need(["a|owntopic|0"] in rows_, "в программе нет кнопки «✨ Өз тақырыбым»")
     sent = await press(f"a|cursec|{key}|5", expect="Выбери урок")
     rows = markup(sent[-1]) if sent else []
     t.need([f"a|curles|{key}|{n}" for n in range(17, 24)] == [r[0] for r in rows[:7]], f"уроки раздела 5: {rows[:2]}")
@@ -1126,6 +1129,248 @@ def _copy_tmp(media, name):
     dst = os.path.join(media.MEDIA_DIR, f"tmp_test_{name}")
     shutil.copy(os.path.join(fake.MEDIA, name), dst)
     return dst
+
+
+# ================= 15. поиск роликов: отсев, спрос, идея визуала; «✨ Өз тақырыбым» =================
+async def t15_research(t, E):
+    M, svc, db, net, C = E.M, E.svc, E.db, E.net, E.C
+    from bot import ideas
+    old_key = C.YOUTUBE_API_KEY
+    C.YOUTUBE_API_KEY = "test-youtube-key"
+    try:
+        k_yt, k_cl, k_tg = len(net.yt), len(net.claude), len(net.tg)
+        svc.add_idea_checked("Дзюдода неге құлау қауіпсіз?")
+        x = net.find("✅ В трекере", k_tg)
+        txt = (x or {}).get("text", "")
+        t.need("📈 Спрос: средний" in txt and "подошло 3 из 4" in txt, f"спрос посчитан не так: {txt[:200]}")
+        t.need("Karate" not in txt and "💡 Идея визуала" in txt, "каратэ не отсеяно или нет идеи визуала")
+        qs = [y.get("q", "") for y in net.yt[k_yt:]]
+        t.need(any(q.endswith("for kids science experiment") for q in qs), f"запрос не на английском + for kids: {qs}")
+        t.need(all(y.get("safeSearch") == "strict" for y in net.yt[k_yt:]), "поиск без safeSearch=strict")
+        flt = [c for c in net.claude[k_cl:] if "отбираешь референсы" in str(c.get("system"))]
+        t.need(len(flt) == 1 and flt[0].get("model") == E.agent.HAIKU, "отсев референсов не через Haiku")
+        k_yt = len(net.yt)
+        r = ideas.research("Дзюдода неге құлау қауіпсіз?")
+        t.need(len(net.yt) == k_yt and r and r.get("kept") == 3, "повторный поиск не из кэша")
+        # сценарий получает идею визуала, автор видит спрос
+        net.queue[:] = [fake.answer(fake.ANSWERS["script"])]
+        k_cl, k_tg = len(net.claude), len(net.tg)
+        pid = svc.new_project("Неге түсте көлеңке қысқа?")
+        req = next((c for c in net.claude[k_cl:] if "сценарист детского научного" in str(c.get("system"))), {})
+        t.need("наглядно показывают в похожих роликах" in str(req.get("messages")), "идея визуала не дошла до сценариста")
+        x = net.find(f"🎬 #{pid}", k_tg)
+        t.need(x and "📈 Спрос" in x["text"], "в сообщении сценария нет спроса")
+        # «✨ Өз тақырыбым»: кнопка → ответом тема → сразу сценарий
+        sent = await E.call(t, "✨ Өз тақырыбым", M.on_button, E.button("a|owntopic|0"), "ОТВЕТЬ на это сообщение")
+        own = next((x for x in sent if "Өз тақырыбым" in x["text"]), None)
+        net.queue[:] = [fake.answer(fake.ANSWERS["script"])]
+        if own:
+            await E.call(t, "своя тема ответом", M.on_text, E.text("Наурыз көже неге жеті дәмнен?", reply=own["id"]),
+                         "🎬 #")
+            with db.conn() as cn:
+                last = db.get(cn.execute("SELECT MAX(id) FROM projects").fetchone()[0])
+            t.need(last["topic"] == "Наурыз көже неге жеті дәмнен?", f"своя тема: «{last['topic']}»")
+        net.queue.clear()
+        sent = await E.call(t, "/start", M.on_text, E.text("/start"), "/shorts")
+        t.need(sent and "a|owntopic|0" in str(sent[-1]["body"].get("reply_markup")), "под /start нет «✨ Өз тақырыбым»")
+    finally:
+        C.YOUTUBE_API_KEY = old_key
+    t.note("спрос и отсев (каратэ — мимо), кэш, идея визуала в сценарии, своя тема")
+
+
+# ================= 16. экономия API (шаг 6) =================
+async def t16_economy(t, E):
+    svc, db, net, A = E.svc, E.db, E.net, E.agent
+    u = {"input_tokens": 1000, "cache_creation_input_tokens": 2000, "cache_creation": {"ephemeral_1h_input_tokens": 2000},
+         "cache_read_input_tokens": 10000, "output_tokens": 500}
+    t.need(abs(A.cost("claude-sonnet-5-5", u) - 0.016) < 1e-9, f"цена с кэшем 1 ч: {A.cost('claude-sonnet-5-5', u)}")
+
+    def cached(req):
+        sy = req.get("system")
+        return isinstance(sy, list) and sy and (sy[-1].get("cache_control") or {}).get("ttl") == "1h"
+    k = len(net.claude)
+    net.queue[:] = [fake.answer(fake.ANSWERS["script"])]
+    A.write_script("Қар неге ақ?")
+    t.need(len(net.claude) > k and cached(net.claude[k]), "инструкция сценариста без кэша на 1 час")
+    k = len(net.claude)
+    E.review.ai_review(os.path.join(fake.MEDIA, "clip.mp4"), fake.ANSWERS["script"], [])
+    t.need(len(net.claude) > k and cached(net.claude[k]), "инструкция контролёра без кэша на 1 час")
+    # правка анимации — Sonnet, без истории, только изменённые сцены; текст — модель из /модель
+    db.kv_set("agent_model", A.MODELS["fable"])
+    pid = E.mk("approved", voiced=False)
+    before = db.get(pid)["script"]
+    k = len(net.claude)
+    svc.revise(pid, "пусть Зерек удивится в начале", "preview")
+    E.drain_renders()
+    req = net.claude[k] if len(net.claude) > k else {}
+    t.need(req.get("model") == A.ANIM_MODEL and len(req.get("messages") or []) == 1
+           and "Верни ТОЛЬКО изменённые сцены" in str(req.get("messages")), "правка анимации не сценами / не Sonnet")
+    after = db.get(pid)["script"]
+    t.need(after["scenes"][0]["params"].get("emotion") == "surprised" and after["scenes"][1:] == before["scenes"][1:]
+           and [x["voice"] for x in after["scenes"]] == [x["voice"] for x in before["scenes"]],
+           "правка сценами: изменилось не то")
+    t.need(db.get(pid)["messages"][-1]["role"] == "assistant", "история после правки сценами не сохранилась")
+    k = len(net.claude)
+    net.queue[:] = [fake.answer(fake.ANSWERS["script"])]
+    svc.revise(pid, "крючок смешнее")
+    t.need(len(net.claude) > k and net.claude[k].get("model") == A.MODELS["fable"], "правка текста не той моделью")
+    db.kv_set("agent_model", None)
+    # мелкие задачи — Haiku
+    from bot import curriculum as CU
+    k = len(net.claude)
+    CU.questions("4-zharatylystanu", 21)
+    A.shot_ideas(fake.ANSWERS["script"])
+    svc.look_change("субтитры крупнее")
+    models = [c.get("model") for c in net.claude[k:]]
+    t.need(models and all(m == A.HAIKU for m in models), f"мелкие задачи не через Haiku: {models}")
+    # финал с той же картинкой, что проверенное превью, — без Claude; картинка другая — с Claude
+    pid = E.mk("ready", voiced=True, video=True)
+    p = db.get(pid)
+    db.kv_set(f"review_ok_{pid}", svc.vis_hash(p["script"]))
+    k = len(net.claude)
+    res = svc._review(pid, p["video"], "нет.json", final=True)
+    t.need(len(net.claude) == k and res and "повторно не смотрел" in res["summary"], "финал проверялся Claude заново")
+    db.kv_set(f"review_ok_{pid}", "другая")
+    svc._review(pid, p["video"], "нет.json", final=True)
+    t.need(len(net.claude) == k + 1, "финал с новой картинкой не проверен Claude")
+    # автопилот: изменённые сцены — контролёру
+    pid = E.mk("approved")
+    svc._silent_fix(pid, "Исправь по замечаниям контролёра: сцена 1: крупнее")
+    t.need(db.kv_get(f"focus_{pid}") == [1], f"автопилот не запомнил изменённые сцены: {db.kv_get(f'focus_{pid}')}")
+    t.note("кэш 1 ч, правка сценами (Sonnet), Fable — только текст, Haiku для мелочей, финал без повторной проверки")
+
+
+# ================= 17. копии и порядок (шаг 7) =================
+def t17_backups(t, E):
+    svc, db, C = E.svc, E.db, E.C
+    import datetime
+    import sqlite3
+    bdir = svc.BACKUPS
+    os.makedirs(bdir, exist_ok=True)
+    for i in range(20):
+        d = (datetime.date.today() - datetime.timedelta(days=30 + i)).isoformat()
+        open(os.path.join(bdir, f"bot-{d}.db"), "wb").close()
+    db.kv_set("shot_ask_999999", {"pid": 1, "scene": 0})
+    db.kv_set("rules_keep_test", [1])
+    with db.conn() as cn:
+        cn.execute("UPDATE kv SET ts=? WHERE k IN ('shot_ask_999999', 'rules_keep_test')", (time.time() - 100 * 86400,))
+    old_build = os.path.join(C.DATA, "build", "9999-final")
+    os.makedirs(old_build, exist_ok=True)
+    os.utime(old_build, (time.time() - 3 * 86400,) * 2)
+    tmpf = os.path.join(E.media.MEDIA_DIR, "tmp_old.jpg")
+    open(tmpf, "wb").close()
+    os.utime(tmpf, (time.time() - 3 * 86400,) * 2)
+    svc.daily()
+    today = os.path.join(bdir, f"bot-{datetime.date.today().isoformat()}.db")
+    ok = os.path.exists(today)
+    if ok:
+        n = sqlite3.connect(today).execute("SELECT COUNT(*) FROM projects").fetchone()[0]
+        t.need(n > 0, "копия базы пустая")
+    t.need(ok, "ежедневная копия базы не сделана")
+    t.need(len([f for f in os.listdir(bdir) if f.startswith("bot-")]) == svc.KEEP_BACKUPS, "старые копии не убраны")
+    t.need(db.kv_get("shot_ask_999999") is None and db.kv_get("rules_keep_test") == [1], "уборка kv: не то удалено")
+    t.need(not os.path.exists(old_build) and not os.path.exists(tmpf), "брошенная сборка или недокачанный файл не убраны")
+    lock = os.path.join(C.DATA, "requirements-lock.txt")
+    t.need(os.path.exists(lock) and "==" in open(lock, encoding="utf-8").read(), "версии библиотек не записаны")
+    # расходы за неделю выше обычного — предупреждение
+    now = time.time()
+    with db.conn() as cn:
+        cn.execute("DELETE FROM usage")
+        for wk, cost in ((0, 6.0), (1, 1.0), (2, 1.2), (3, 0.9)):
+            cn.execute("INSERT INTO usage(ts,model,what,cost,stop) VALUES(?,?,?,?,?)",
+                       (now - wk * 7 * 86400 - 3600, "claude-sonnet-5-5", "сценарий", cost, "end_turn"))
+    k = len(E.net.tg)
+    t.need(svc.spend_alert() and E.net.find("💰 Расходы на Claude за неделю", k), "нет предупреждения о расходах")
+    with db.conn() as cn:
+        cn.execute("UPDATE usage SET cost=1.1 WHERE cost=6.0")
+    t.need(not svc.spend_alert(), "предупреждение при обычных расходах")
+    # видео опубликованного ролика урока не удаляется уборкой (нужно для сборника)
+    from bot import curriculum as CU
+    pid = E.mk("published", voiced=True, video=True)
+    CU.add_video("4-zharatylystanu", 22, pid)
+    v = db.get(pid)["video"]
+    os.utime(v, (now - 60 * 86400,) * 2)
+    svc.cleanup()
+    t.need(os.path.exists(v), "уборка удалила видео ролика урока")
+    t.note("копия базы, 14 дней, уборка kv/сборок/файлов, версии библиотек, предупреждение о расходах")
+
+
+# ================= 18. сборник по уроку (шаг 11) =================
+async def t18_compilation(t, E):
+    M, svc, db, net = E.M, E.svc, E.db, E.net
+    import bot.service as S
+    from bot import curriculum as CU, dl, publish as PB, compilation as CP
+    key, n = "4-zharatylystanu", 21
+    db.kv_set(f"lesson:{key}-{n}", None)
+    shorts = []
+    for i in range(3):
+        pid = E.mk("ready", voiced=True, video=True, topic=f"Тест Shorts {i + 1}")
+        CU.add_video(key, n, pid)
+        shorts.append(pid)
+    sent = await E.call(t, "/сборник", M.on_text, E.text("/сборник"), "Выбери урок")
+    t.need(sent and f"a|comp|{key}|{n}" in str(sent[-1]["body"].get("reply_markup")), "в списке нет урока 21")
+    await E.call(t, "/сборник 24", M.on_text, E.text("/сборник 24"), "готовых Shorts: 0")
+    k_tg = len(net.tg)
+    await E.call(t, "📼 урок 21", M.on_button, E.button(f"a|comp|{key}|{n}"), "📼 Сборник из Shorts")
+    with db.conn() as cn:
+        cid = cn.execute("SELECT MAX(id) FROM projects").fetchone()[0]
+    p = db.get(cid)
+    t.need(p["stage"] == "review" and len(p["script"]["scenes"]) == CP.expected(3) == 11,
+           f"сценарий сборника: этап {p['stage']}, фраз {len(p['script']['scenes'])}")
+    t.need(CP.meta(cid) and CP.meta(cid)["shorts"] == shorts, "сборник не помнит свои Shorts")
+    t.need(not any(x["id"] == cid for x in svc.lesson_finished(key, n)), "сборник считается Shorts урока")
+    # запись — как обычно; сборка: связки — заводом (заглушка), куски — настоящим ffmpeg в 16:9
+    db.update(cid, stage="voiced", voices=[{"file_id": f"v{i}", "duration": 2} for i in range(11)])
+    real_run = S.subprocess.run
+    calls = []
+
+    def run(args, cwd=None, env=None, **kw):
+        if any("factory.render" in str(a) for a in args):
+            calls.append(json.load(open(args[-1], encoding="utf-8")))
+            shutil.copy(os.path.join(fake.MEDIA, "clip.mp4"), env["VIDEO_OUT"])
+            return subprocess.CompletedProcess(args, 0, "OK\n", "")
+        return real_run(args, cwd=cwd, env=env, **kw)
+    host, start = dl.host, dl.start
+    dl.host, dl.start = (lambda: "203.0.113.5"), (lambda: True)
+    S.subprocess.run = run
+    k_tg = len(net.tg)
+    try:
+        svc.render(cid, "final")
+    except Exception:
+        t.bad(f"сборка сборника: {exc_line()}")
+    finally:
+        S.subprocess.run = real_run
+        dl.host, dl.start = host, start
+    p = db.get(cid)
+    t.need(p["stage"] == "ready" and p.get("video") and os.path.exists(p["video"]), f"сборник не готов ({p['stage']})")
+    plan = CP.plan(3)
+    t.need(len(calls) == sum(1 for x in plan if x[0] != "short"), f"заводу кусков {len(calls)}")
+    t.need(any(c["scenes"][0].get("sub") == "Ойлан!" and c["scenes"][0].get("dur") == 4 for c in calls),
+           "нет паузы «Ойлан!»")
+    if p.get("video") and os.path.exists(p["video"]):
+        w, h, dur = E.media.probe(p["video"])
+        t.need((w, h) == (1920, 1080), f"сборник не 16:9: {w}×{h}")
+        t.need(abs(dur - 2.5 * len(plan)) < 2.5, f"длина {dur:.1f} с вместо ≈{2.5 * len(plan):.1f}")
+    msg = net.find(f"📼 #{cid} готов", k_tg)
+    t.need(msg and "http://203.0.113.5:8765/dl/" in msg["text"], "нет ссылки на полное качество")
+    tc = (CP.meta(cid) or {}).get("timecodes", "")
+    t.need(tc.startswith("0:00 Кіріспе") and "1-сұрақ:" in tc and "Викторина" in tc, f"таймкоды: {tc[:120]}")
+    t.need(any(x["m"] == "sendVideo" for x in net.tg[k_tg:]), "копия сборника не отправлена")
+    token = re.search(r"/dl/([^/\s]+)/", (msg or {}).get("text", ""))
+    t.need(token and dl.lookup(token.group(1)) and dl.lookup(token.group(1))[0] == p["video"] and not dl.lookup("x"),
+           "ссылка не ведёт к файлу сборника")
+    import datetime as _dt
+    pkg = PB.package(p, _dt.date.today() + _dt.timedelta(days=3))
+    t.need("#shorts" not in pkg and "0:00 Кіріспе" in pkg and "Связанное видео" in pkg and "21-сабақ" in pkg,
+           "пакет публикации сборника не тот")
+    # сценарий с другим числом фраз — понятная ошибка, а не кривое видео
+    db.update(cid, stage="voiced", script=dict(p["script"], scenes=p["script"]["scenes"][:5]))
+    try:
+        svc.render(cid, "final")
+        t.bad("сборник с 5 фразами собрался")
+    except RuntimeError as e:
+        t.need("фраз" in str(e), f"ошибка без понятной причины: {e}")
+    t.note(f"сборник 3 Shorts: {len(plan)} кусков, 16:9, таймкоды, ссылка, пакет")
 
 
 # ================= 5. правки: текст фраз и голос сохраняются =================

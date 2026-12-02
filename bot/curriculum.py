@@ -154,7 +154,7 @@ def questions(key, n, avoid=()):
            + ("Эти вопросы уже были — не повторяй и не предлагай похожие:\n" + "\n".join(f"- {a}" for a in avoid)
               if avoid else ""))
     ans = agent.call_claude_json([{"role": "user", "content": req}], system=Q_SYSTEM, max_tokens=6000,
-                                 schema=Q_SCHEMA, what="вопросы по уроку")
+                                 schema=Q_SCHEMA, what="вопросы по уроку", model=agent.HAIKU)   # шаг 6: Haiku
     out = []
     for q in (ans.get("questions") if isinstance(ans, dict) else None) or []:
         if isinstance(q, dict) and str(q.get("kk", "")).strip():

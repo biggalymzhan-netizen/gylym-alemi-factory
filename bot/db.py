@@ -58,6 +58,9 @@ def init():
         for col in ("preview_msg_id", "video_msg_id"):      # добавлены позже — дописать в старую базу
             if col not in cols:
                 c.execute(f"ALTER TABLE projects ADD COLUMN {col} INTEGER")
+        if "ts" not in {r["name"] for r in c.execute("PRAGMA table_info(kv)")}:   # шаг 7: возраст ключа — для уборки
+            c.execute("ALTER TABLE kv ADD COLUMN ts REAL")
+            c.execute("UPDATE kv SET ts=?", (time.time(),))
 
 
 def _row(r):
@@ -123,10 +126,48 @@ def kv_get(k, default=None):
         return json.loads(r["v"]) if r else default
 
 
+_kv_ts = None
+
+
 def kv_set(k, v):
+    global _kv_ts
     with conn() as c:
-        c.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                  (k, json.dumps(v, ensure_ascii=False)))
+        if _kv_ts is None:
+            _kv_ts = "ts" in {r["name"] for r in c.execute("PRAGMA table_info(kv)")}
+        if _kv_ts:
+            c.execute("INSERT INTO kv(k,v,ts) VALUES(?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, ts=excluded.ts",
+                      (k, json.dumps(v, ensure_ascii=False), time.time()))
+        else:
+            c.execute("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                      (k, json.dumps(v, ensure_ascii=False)))
+
+
+# служебные ключи, которые нужны неделями, а не годами: ответы на сообщения, проверки, черновики правок
+TRANSIENT = ("shot_ask_", "media_msg_", "lesson_ask_", "own_topic_", "review_", "auto_log_", "last_remark_", "shots_",
+             "stock_seen_", "focus_", "remarks_", "research:", "research_of_", "lesson_q:", "mbatch_")
+
+
+def kv_cleanup(days=90):
+    """Удалить служебные ключи старше days дней (уроки, правила, расписание и настройки не трогаем)."""
+    edge = time.time() - days * 86400
+    with conn() as c:
+        if "ts" not in {r["name"] for r in c.execute("PRAGMA table_info(kv)")}:
+            return 0
+        n = 0
+        for p in TRANSIENT:
+            n += c.execute("DELETE FROM kv WHERE substr(k, 1, ?) = ? AND ts < ?", (len(p), p, edge)).rowcount
+        return n
+
+
+def snapshot(dst):
+    """Целая копия базы, даже если бот в неё пишет (sqlite backup, не копирование файла на ходу)."""
+    src, out = sqlite3.connect(DB_PATH, timeout=30), sqlite3.connect(dst)
+    try:
+        src.backup(out)
+    finally:
+        out.close()
+        src.close()
+    return dst
 
 
 # ---------------- учёт расходов на Claude (/расходы) ----------------
