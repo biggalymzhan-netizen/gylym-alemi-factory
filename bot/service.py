@@ -15,7 +15,7 @@ import threading
 import time
 import traceback
 
-from . import agent, config as C, db, ideas, logbuf, media, publish, review, sheets
+from . import agent, config as C, curriculum, db, ideas, logbuf, media, publish, review, sheets
 from factory import look as LOOK
 
 LOOK_FILE = os.path.join(C.DATA, "look.json")
@@ -60,15 +60,20 @@ class Service:
         db.kv_set("session", None)
 
     # ---------------- СЦЕНАРИИ ----------------
-    def new_project(self, topic, row=None, quiet=False):
+    def new_project(self, topic, row=None, quiet=False, lesson=None):
+        """lesson=(key, №) — ролик по уроку программы (📚 Бағдарлама): урок запоминается за роликом."""
         if row is None:
             try:
                 row = sheets.add_idea(topic, status="Сценарий")
             except Exception as e:
                 log.warning("tracker: %s", e)
         pid = db.create(topic, row)
+        tag = ""
+        if lesson:
+            curriculum.add_video(lesson[0], lesson[1], pid)
+            tag = f"\n📚 {curriculum.label(*lesson)}"
         if not quiet:
-            self.ui.send(f"🐆 Зерек пишет сценарий #{pid} «{topic}»… (около минуты)")
+            self.ui.send(f"🐆 Зерек пишет сценарий #{pid} «{topic}»… (около минуты){tag}")
         try:
             with agent.purpose(pid=pid):
                 script, msgs = agent.write_script(topic)
@@ -178,6 +183,121 @@ class Service:
                 log.warning("add_idea: %s", e)
         self.ui.send("🗓 Добавил в трекер:\n" + "\n".join(f"• {t}" for t in topics) +
                      "\n\nДальше: /пакет 7 — сценарии на неделю.")
+
+    # ---------------- ШКОЛЬНАЯ ПРОГРАММА (📚 Бағдарлама, шаг 8) ----------------
+    STAGE_RU = {"writing": "пишется", "review": "сценарий", "approved": "одобрен", "voiced": "озвучен",
+                "rendering": "собирается", "ready": "готов", "published": "опубликован"}
+
+    def program(self, arg=""):
+        """/бағдарлама — классы и предметы; /бағдарлама 19 — сразу урок 19 (если программа одна или первая)."""
+        bs = curriculum.books()
+        if not bs:
+            self.ui.send("📚 Программ пока нет. Пришли Claude фото оглавления учебника — он добавит её обновлением.")
+            return
+        m = re.fullmatch(r"\s*(\d{1,3})\s*", arg or "")
+        if m:
+            key = next(iter(bs))
+            if curriculum.lesson(key, int(m.group(1)))[0]:
+                self.program_lesson(key, int(m.group(1)))
+            else:
+                self.ui.send(f"📚 В «{curriculum.name(bs[key])}» нет урока {m.group(1)}.")
+            return
+        if len(bs) == 1:
+            self.program_book(next(iter(bs)))
+            return
+        rows = [[(f"📘 {curriculum.name(b)}", f"a|cur|{k}")] for k, b in bs.items()]
+        self.ui.send("📚 Бағдарлама — темы роликов по школьной программе. Выбери класс и предмет:", rows)
+
+    def program_book(self, key):
+        b = curriculum.book(key)
+        if not b:
+            self.program()
+            return
+        rows = []
+        for s in b["sections"]:
+            k = sum(curriculum.count(key, ls["n"]) for ls in s["lessons"])
+            rows.append([(f"{s['n']}. {curriculum.short(s['title'])}" + (f" · 🎬{k}" if k else ""),
+                          f"a|cursec|{key}|{s['n']}")])
+        if len(curriculum.books()) > 1:
+            rows.append([("⬅️ Другой предмет", "a|cur|")])
+        self.ui.send(f"📚 {curriculum.name(b)} — выбери раздел.\n"
+                     "Учебник — только компас: по уроку Зерек предложит 3 неожиданных вопроса из жизни.\n"
+                     "🎬N — сколько роликов по разделу уже сделано.", rows)
+
+    def program_section(self, key, sn):
+        b = curriculum.book(key)
+        s = curriculum.section(b, sn) if b else None
+        if not s:
+            self.program_book(key)
+            return
+        rows = []
+        for ls in s["lessons"]:
+            k = curriculum.count(key, ls["n"])
+            t = f"{ls['n']}. {ls['title']}" + (" ⭐" if ls.get("star") else "") + (f" · 🎬{k}" if k else "")
+            rows.append([(t[:60], f"a|curles|{key}|{ls['n']}")])
+        rows.append([("⬅️ Разделы", f"a|cur|{key}")])
+        notes = [f"{ls['n']} — {ls['note']}" for ls in s["lessons"] if ls.get("note")]
+        self.ui.send(f"📚 {curriculum.name(b)} · {s['title']}\nВыбери урок. ⭐ — самые «шортсовые» темы, "
+                     "🎬N — роликов уже сделано." + ("\nНе для Shorts: " + "; ".join(notes) if notes else ""), rows)
+
+    def program_lesson(self, key, n, more=False):
+        """Урок → 3 неожиданных вопроса (Claude) → кнопка «🎬 Этот» → обычный путь сценария."""
+        b, s, ls = curriculum.lesson(key, n)
+        if not b:
+            self.ui.send("📚 Такого урока нет. /бағдарлама")
+            return
+        done = curriculum.videos(key, n)
+        offered = db.kv_get(f"lesson_q:{key}-{n}") or []
+        if offered and not more:
+            qs = offered[-3:]
+        else:
+            if not more:
+                self.ui.send(f"📚 {n}-сабақ «{ls['title']}» — Зерек придумывает 3 вопроса из жизни… (≈ 20 с)")
+            avoid = [p["topic"] for p in done] + [q["kk"] for q in offered]
+            try:
+                qs = curriculum.questions(key, n, avoid[-30:])
+            except Exception as e:
+                self.ui.send(f"⚠️ Вопросы по уроку не получились: {e}\nПодробно: /лог",
+                             kb([("🔁 Ещё раз", f"a|curmore|{key}|{n}")]))
+                return
+            db.kv_set(f"lesson_q:{key}-{n}", (offered + qs)[-30:])
+        t = [f"📚 {curriculum.label(key, n)} · «{ls['title']}»"]
+        if done:
+            t.append(f"Роликов по уроку: {len(done)} — " + "; ".join(
+                f"#{p['id']} «{p['topic']}» ({self.STAGE_RU.get(p['stage'], p['stage'])})" for p in done[:4]))
+        t.append("")
+        for i, q in enumerate(qs, 1):
+            t.append(f"{i}. {q['kk']}\n   {q['ru']}" + (f"\n   💡 {q['idea']}" if q.get("idea") else ""))
+        t.append("\nВыбери вопрос — Зерек напишет сценарий. Свой вопрос — ОТВЕТЬ на это сообщение текстом.")
+        rows = [[(f"🎬 {i}", f"a|curq|{key}|{n}|{i - 1}") for i in range(1, len(qs) + 1)],
+                [("🔄 Другие 3", f"a|curmore|{key}|{n}"), ("⬅️ Уроки", f"a|cursec|{key}|{s['n']}")]]
+        mid = self.ui.send("\n".join(t), rows)
+        if mid:
+            db.kv_set(f"lesson_ask_{mid}", {"key": key, "n": n, "qs": qs})
+
+    def program_pick(self, key, n, i, msg_id=None):
+        """Кнопка «🎬 i» — вопросы берём из того самого сообщения (после «🔄 Другие 3» старые кнопки не путаются)."""
+        a = self.lesson_ask(msg_id) if msg_id else None
+        qs = (a or {}).get("qs") or (db.kv_get(f"lesson_q:{key}-{n}") or [])[-3:]
+        if not (0 <= i < len(qs)):
+            self.ui.send("📚 Этот список вопросов устарел — открываю урок заново.")
+            self.program_lesson(key, n)
+            return
+        self.new_project(qs[i]["kk"], lesson=(key, n))
+
+    def lesson_ask(self, msg_id):
+        return db.kv_get(f"lesson_ask_{msg_id}")
+
+    def program_own(self, msg_id, text):
+        """Ответ на сообщение с вопросами урока: свой вопрос (или номер 1–3)."""
+        a = self.lesson_ask(msg_id)
+        text = (text or "").strip()
+        if not a or not text:
+            return
+        if re.fullmatch(r"[1-3]", text) and len(a.get("qs") or []) >= int(text):
+            self.new_project(a["qs"][int(text) - 1]["kk"], lesson=(a["key"], a["n"]))
+        else:
+            self.new_project(text, lesson=(a["key"], a["n"]))
 
     # ---------------- КНОПКИ СЦЕНАРИЯ ----------------
     def approve(self, pid):

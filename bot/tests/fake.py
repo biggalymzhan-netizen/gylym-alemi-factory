@@ -218,6 +218,8 @@ def auto_answer(payload):
                        "comment": ANSWERS["look"]["comment"]})
     if "реальные кадры к сценарию" in system:
         return answer({"shots": ANSWERS["shots"]})
+    if "выбирать темы по школьной программе" in system:     # 📚 Бағдарлама: 3 вопроса по уроку
+        return answer(ANSWERS["lesson_q_more"] if "уже были" in last else ANSWERS["lesson_q"])
     if "помощник детского научного канала" in system:        # запасной путь поиска роликов (Haiku)
         props = (((payload.get("output_config") or {}).get("format") or {}).get("schema") or {}).get("properties", {})
         return answer({"score": 4, "reason": "Тест: понятный вопрос ребёнка"} if "score" in props else {"text": "test"})

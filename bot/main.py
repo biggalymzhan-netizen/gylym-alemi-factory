@@ -31,6 +31,8 @@ log = logging.getLogger("bot")
 HELP = """🐆 Ғылым әлемі — команды
 
 Ролики:
+/бағдарлама — 📚 темы по школьной программе: класс → раздел → урок → 3 вопроса из жизни → сценарий
+  (/бағдарлама 19 — сразу урок 19; свой вопрос — ответь на сообщение с вопросами)
 /shorts Тема — один сценарий по теме
 /пакет 7 — сценарии пачкой из идей трекера
 /запись — записать голос: по одному ролику (фразы → видео → правки → «🎙 Следующий ролик»)
@@ -203,7 +205,9 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     cmd = text.split()[0].lower().split("@")[0] if text.startswith("/") else ""
 
     if cmd in ("/start", "/help", "/помощь"):
-        ui.send(HELP)
+        ui.send(HELP, [[("📚 Бағдарлама", "a|cur|")]])
+    elif cmd in ("/бағдарлама", "/багдарлама", "/программа", "/program", "/урок", "/lesson"):
+        await run(svc.program, text.split(None, 1)[1] if len(text.split()) > 1 else "")
     elif cmd in ("/shorts", "/шортс"):
         topic = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
         if not topic:
@@ -300,6 +304,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ui.send("Не знаю такую команду. /help")
     elif msg.reply_to_message and msg.reply_to_message.message_id == db.kv_get("look_msg_id"):
         await run(svc.look_change, text)
+    elif msg.reply_to_message and svc.lesson_ask(msg.reply_to_message.message_id):
+        await run(svc.program_own, msg.reply_to_message.message_id, text)
     elif msg.reply_to_message and svc.shot_ask(msg.reply_to_message.message_id):
         await run(svc.attach_existing, svc.shot_ask(msg.reply_to_message.message_id), text)
     elif msg.reply_to_message and svc.media_for_msg(msg.reply_to_message.message_id):
@@ -618,13 +624,26 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
         await run(svc.scheduled, pid, p[3])
+    elif act == "cur":                          # 📚 Бағдарлама: класс/предмет → разделы
+        if len(p) > 2 and p[2]:
+            await run(svc.program_book, p[2])
+        else:
+            await run(svc.program)
+    elif act == "cursec" and len(p) > 3 and p[3].isdigit():
+        await run(svc.program_section, p[2], int(p[3]))
+    elif act in ("curles", "curmore") and len(p) > 3 and p[3].isdigit():
+        await run(svc.program_lesson, p[2], int(p[3]), act == "curmore")
+    elif act == "curq" and len(p) > 4 and p[3].isdigit() and p[4].isdigit():
+        mid = q.message.message_id if q.message else None
+        await run(svc.program_pick, p[2], int(p[3]), int(p[4]), mid)
     elif act == "musplay" and len(p) > 2:
         await run(svc.music_play, p[2])
     elif act == "musdef" and len(p) > 2:
         await run(svc.music_menu, p[2])
 
 
-MENU = [("help", "Все команды"), ("shorts", "Сценарий по теме: /shorts Тема"), ("media", "Медиатека: фото и видео"),
+MENU = [("help", "Все команды"), ("program", "📚 Темы по школьной программе"),
+        ("shorts", "Сценарий по теме: /shorts Тема"), ("media", "Медиатека: фото и видео"),
         ("schedule", "Расписание публикаций"), ("music", "Музыка роликов"), ("memo", "Как снимать для канала"),
         ("youtube", "Заявка на автопубликацию"), ("plan", "Контент-план: /plan 30"),
         ("batch", "Пакет сценариев: /batch 7"), ("rec", "Записать голос (по одному ролику)"), ("stop", "Пауза записи"),

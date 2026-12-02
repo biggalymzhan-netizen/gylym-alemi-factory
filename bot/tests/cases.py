@@ -536,6 +536,16 @@ async def t3_handlers(t, E):
     t.need(log.count("restart") == 3, f"перезапусков {log.count('restart')} вместо 3 (применить, откат ×2)")
     await btn("x|чужая|1", quiet=True)
     await btn("a|неизвестно|1", quiet=True)
+    # ---- 📚 Бағдарлама (подробно — тест 12) ----
+    for s_, exp in [("/бағдарлама", "выбери раздел"), ("/program", "📚"), ("/программа", "📚"),
+                    ("/багдарлама 99", "нет урока 99"), ("/урок 19", "Көлеңкені")]:
+        await cmd(s_, exp)
+    for d_, exp in [("a|cur|", "выбери раздел"), ("a|cur|4-zharatylystanu", "выбери раздел"),
+                    ("a|cur|net-takoi", "выбери раздел"), ("a|cursec|4-zharatylystanu|5", "Выбери урок"),
+                    ("a|cursec|4-zharatylystanu|99", "выбери раздел"), ("a|curles|4-zharatylystanu|21", "21-сабақ"),
+                    ("a|curmore|4-zharatylystanu|21", "21-сабақ"), ("a|curles|4-zharatylystanu|999", "Такого урока нет"),
+                    ("a|curq|4-zharatylystanu|21|0", "🎬 #"), ("a|curq|4-zharatylystanu|21|7", "устарел")]:
+        await btn(d_, exp)
     # понедельник 9:00: копия базы, уборка старых видео опубликованных, план, напоминание о пакете
     old_pub = E.mk("published", voiced=True, video=True)
     old_video = db.get(old_pub)["video"]
@@ -682,6 +692,120 @@ def t4_script(t, E):
     net.queue.clear()
     db.kv_set("rules", [])
     t.note(f"{len(cases)} ответов + {len(fails)} сбоя, запросов к Claude {len(net.claude)}, строк учёта {len(rows)}")
+
+
+# ================= 12. 📚 Бағдарлама: урок → 3 вопроса → сценарий =================
+async def t12_program(t, E):
+    M, svc, db, net = E.M, E.svc, E.db, E.net
+    from bot import curriculum as CU
+    import glob
+    files = sorted(glob.glob(os.path.join(CU.DIR, "*.json")))
+    t.need(files, "нет файлов assets/curriculum")
+    for f in files:                                     # каждый файл программы читается и без ошибок
+        try:
+            b = json.load(open(f, encoding="utf-8"))
+        except ValueError as e:
+            t.bad(f"{os.path.basename(f)}: не JSON ({e})")
+            continue
+        pr = CU.check(b)
+        t.need(not pr, f"{os.path.basename(f)}: " + "; ".join(pr[:3]))
+        t.need(os.path.basename(f) == b.get("key", "") + ".json", f"{os.path.basename(f)}: имя файла ≠ key")
+    books = CU.books()
+    t.need(len(books) == len(files), f"программ прочитано {len(books)} из {len(files)}")
+    key = "4-zharatylystanu"
+    b = books.get(key)
+    if not t.need(b, "нет программы 4-сынып · Жаратылыстану"):
+        return
+    nums = [ls["n"] for s in b["sections"] for ls in s["lessons"]]
+    t.need(nums == list(range(1, 35)) and len(b["sections"]) == 8, f"уроков {len(nums)}, разделов {len(b['sections'])}")
+    t.need(CU.check({"key": "Плохой ключ", "grade": "4", "sections": []}), "проверка не видит сломанный файл")
+    t.need(CU.label(key, 19) == "4-сынып · Жаратылыстану · 19-сабақ", f"метка урока: {CU.label(key, 19)}")
+
+    def markup(x):
+        return [[bt["callback_data"] for bt in row] for row in ((x or {}).get("body", {}).get("reply_markup") or {})
+                .get("inline_keyboard", [])]
+
+    async def press(data, msg_id=None, expect=None):
+        m = E.msg(text="…")
+        if msg_id:
+            m["message_id"] = msg_id
+        u = E.upd("callback_query", {"id": str(next(E.seq)), "chat_instance": "t", "data": data,
+                                     "from": {"id": E.chat, "is_bot": False, "first_name": "Тест"}, "message": m})
+        return await E.call(t, f"кнопка {data}", M.on_button, u, expect)
+
+    for n in (3, 19):                               # тест 3 уже открывал уроки — начинаем с чистого листа
+        db.kv_set(f"lesson_q:{key}-{n}", None)
+        db.kv_set(f"lesson:{key}-{n}", None)
+    # меню → раздел 5 → урок 19: ⭐, вопросы Claude, кнопки
+    sent = await E.call(t, "/бағдарлама", M.on_text, E.text("/бағдарлама"), "выбери раздел")
+    t.need(sent and len(markup(sent[-1])) == 8, "разделов-кнопок не 8")
+    sent = await press(f"a|cursec|{key}|5", expect="Выбери урок")
+    rows = markup(sent[-1]) if sent else []
+    t.need([f"a|curles|{key}|{n}" for n in range(17, 24)] == [r[0] for r in rows[:7]], f"уроки раздела 5: {rows[:2]}")
+    btn19 = next((bt["text"] for row in sent[-1]["body"]["reply_markup"]["inline_keyboard"] for bt in row
+                  if bt["callback_data"].endswith("|19")), "") if sent else ""
+    t.need("⭐" in btn19 and "🎬" not in btn19, f"кнопка урока 19 до роликов: «{btn19}»")
+    k = len(net.claude)
+    sent = await press(f"a|curles|{key}|19", expect="Неге түсте көлеңке қысқа")
+    t.need(len(net.claude) == k + 1, f"запросов к Claude {len(net.claude) - k} вместо 1")
+    if len(net.claude) > k:
+        req = net.claude[k]
+        t.need("Көлеңкені өзгертуге бола ма?" in str(req["messages"]), "Claude не получил тему урока")
+        fmt = (req.get("output_config") or {}).get("format") or {}
+        t.need(fmt and not fake.schema_problems(fmt.get("schema")), "вопросы по уроку без схемы или схема вне лимитов")
+    qmsg = next((x for x in reversed(sent or []) if "Неге түсте" in x["text"]), None)
+    if not t.need(qmsg, "нет сообщения с вопросами"):
+        return
+    t.need([f"a|curq|{key}|19|{i}" for i in range(3)] == markup(qmsg)[0], f"кнопки вопросов: {markup(qmsg)[:1]}")
+    # выбор вопроса 1 → обычный путь сценария, ролик помнит урок
+    k_tg = len(net.tg)
+    await press(f"a|curq|{key}|19|0", qmsg["id"], "4-сынып · Жаратылыстану · 19-сабақ")
+    with db.conn() as cn:
+        pid = cn.execute("SELECT MAX(id) FROM projects").fetchone()[0]
+    p = db.get(pid)
+    t.need(p["topic"] == "Неге түсте көлеңке қысқа, ал кешке ұзын?" and p["stage"] == "review",
+           f"ролик по уроку: «{p['topic']}», этап {p['stage']}")
+    t.need(net.find("🎬 #" + str(pid), k_tg), "сценарий по уроку не пришёл")
+    t.need((CU.of(pid) or {}).get("label") == "4-сынып · Жаратылыстану · 19-сабақ", f"ролик не помнит урок: {CU.of(pid)}")
+    t.need(CU.count(key, 19) == 1, f"счётчик урока 19: {CU.count(key, 19)} вместо 1")
+    # у урока 19 — «🎬1», вопросы второй раз не спрашиваем у Claude
+    sent = await press(f"a|cursec|{key}|5")
+    btn19 = next((bt["text"] for row in sent[-1]["body"]["reply_markup"]["inline_keyboard"] for bt in row
+                  if bt["callback_data"].endswith("|19")), "") if sent else ""
+    t.need("🎬1" in btn19, f"у урока 19 нет «🎬1»: «{btn19}»")
+    sent = await press(f"a|cursec|{key}|5")
+    k = len(net.claude)
+    sent = await press(f"a|curles|{key}|19", expect="Роликов по уроку: 1")
+    t.need(len(net.claude) == k, "вопросы урока спрошены у Claude повторно")
+    # «🔄 Другие 3»: сделанное и предложенное не повторяется; старое сообщение выбирает СВОИ вопросы
+    k = len(net.claude)
+    sent = await press(f"a|curmore|{key}|19", expect="Неге көлеңке ешқашан түсті")
+    if t.need(len(net.claude) == k + 1, "«Другие 3» не спросили Claude"):
+        body = str(net.claude[k]["messages"])
+        t.need("уже были" in body and "Неге бұлтты күні" in body, "Claude не знает, какие вопросы уже были")
+    await press(f"a|curq|{key}|19|1", qmsg["id"], "🎬 #")       # кнопка 2 из ПЕРВОГО сообщения
+    with db.conn() as cn:
+        pid2 = cn.execute("SELECT MAX(id) FROM projects").fetchone()[0]
+    t.need(db.get(pid2)["topic"] == "Неге бұлтты күні көлеңке жоқ?", f"старая кнопка взяла «{db.get(pid2)['topic']}»")
+    # свой вопрос и номер — ответом на сообщение с вопросами
+    new = next((x for x in reversed(net.sent()) if "Неге көлеңке ешқашан түсті" in x["text"]), None)
+    await E.call(t, "свой вопрос ответом", M.on_text, E.text("Неге мысықтың көлеңкесі үлкен?", reply=new["id"]),
+                 "19-сабақ")
+    await E.call(t, "номер ответом", M.on_text, E.text("3", reply=new["id"]), "Ай көлеңкесі")
+    with db.conn() as cn:
+        last = [db.get(r[0])["topic"] for r in cn.execute("SELECT id FROM projects ORDER BY id DESC LIMIT 2")]
+    t.need(last == ["Ай көлеңкесі Жерге түсе ме?", "Неге мысықтың көлеңкесі үлкен?"], f"ответы: {last}")
+    t.need(CU.count(key, 19) == 4, f"счётчик урока 19: {CU.count(key, 19)} вместо 4")
+    await E.call(t, "/отмена", M.on_text, E.text(f"/отмена {pid2}"), "отменён")
+    t.need(CU.count(key, 19) == 3, "отменённый ролик всё ещё в счётчике урока")
+    # Claude не ответил — понятная причина и «🔁 Ещё раз», без падения
+    net.queue[:] = [fake.api_error(401, "invalid x-api-key")]
+    sent = await E.call(t, "сбой Claude", M.on_button, E.button(f"a|curmore|{key}|3"), "Вопросы по уроку не получились")
+    t.need(sent and [f"a|curmore|{key}|3"] in markup(sent[-1]), "после сбоя нет кнопки «🔁 Ещё раз»")
+    net.queue.clear()
+    # учёт расходов видит вопросы по уроку
+    t.need(any(r["what"] == "вопросы по уроку" for r in db.usage_since(0)), "вопросы по уроку не в /расходы")
+    t.note(f"программ {len(books)}, уроков {len(nums)}, роликов по уроку 19: {CU.count(key, 19)}")
 
 
 # ================= 5. правки: текст фраз и голос сохраняются =================
