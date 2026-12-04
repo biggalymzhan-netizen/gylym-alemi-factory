@@ -14,7 +14,7 @@ import os
 import subprocess
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from manim import *
 from manim.camera.camera import Camera
 
@@ -162,7 +162,7 @@ class FrameStream:
     def __deepcopy__(self, memo):          # поток ffmpeg один на всех копиях
         return self
 
-    def __init__(self, path, tw, th, focus=(0.5, 0.5), start=0.0, need=6.0, contain=False):
+    def __init__(self, path, tw, th, focus=(0.5, 0.5), start=0.0, need=6.0, contain=False, fit=None):
         sw, sh, dur = probe(path)
         if not sw or not sh:
             raise RuntimeError("видео не читается")
@@ -170,6 +170,13 @@ class FrameStream:
         slow = min(1.6, need / avail) if avail < need else 1.0       # коротковато — чуть замедлим
         if contain:
             vf = f"scale={tw}:{th}:flags=bicubic"
+        elif fit:                      # целиком по ширине, фон — та же картинка, размытая (fit = (y0, высота))
+            fy0, fh = fit
+            k = max(tw / sw, th / sh)
+            w2, h2 = int(np.ceil(sw * k)), int(np.ceil(sh * k))
+            vf = (f"split[a][b];[a]scale={w2 // 8}:{h2 // 8},crop={tw // 8}:{th // 8},boxblur=6:2,"
+                  f"scale={tw}:{th},eq=brightness=-0.18:saturation=0.8[bg];"
+                  f"[b]scale={tw}:{fh}:flags=bicubic[fg];[bg][fg]overlay=0:{fy0}")
         else:
             k = max(tw / sw, th / sh)
             w2, h2 = int(np.ceil(sw * k)), int(np.ceil(sh * k))
@@ -220,10 +227,32 @@ def px_per_unit():
 
 
 # ---------------- на весь экран ----------------
+def is_wide(sw, sh, fit="auto"):
+    """Показывать кадр целиком по ширине с размытым фоном? auto — да для горизонтальных и квадратных."""
+    f = str(fit or "auto").lower()
+    if f in ("cover", "full", "crop"):
+        return False
+    if f in ("blur", "fit", "contain"):
+        return bool(sw and sh)
+    if str(LOOK.get("photo_fit", "auto")).lower() == "cover":
+        return False
+    return bool(sw and sh) and sw / sh > 0.8
+
+
+def blur_fill(im, tw, th):
+    """Фон под горизонтальным кадром: та же картинка на весь экран, сильно размытая и чуть темнее."""
+    x0, y0, x1, y1 = cover_box(im.width, im.height, tw, th)
+    small = im.crop((int(x0), int(y0), int(x1), int(y1))).convert("RGB").resize((max(1, tw // 8), max(1, th // 8)))
+    small = small.filter(ImageFilter.GaussianBlur(4))
+    arr = np.array(small).astype(np.float32) * 0.72
+    big = Image.fromarray(arr.clip(0, 255).astype(np.uint8)).resize((tw, th), Image.BICUBIC)
+    return big.convert("RGBA")
+
+
 class FullFootage(ImageMobject):
     """Фото или видео на весь кадр. Фото плавно наезжает/панорамирует, видео играет без звука."""
 
-    def __init__(self, ref, dur=6.0, move="auto", focus=None, start=0.0, fade=0.35, **kw):
+    def __init__(self, ref, dur=6.0, move="auto", focus=None, start=0.0, fade=0.35, fit="auto", **kw):
         m = resolve(ref)
         if m is None:
             raise FileNotFoundError(f"кадр {ref} не найден")
@@ -233,22 +262,35 @@ class FullFootage(ImageMobject):
         self.focus = _focus(focus, (0.5, 0.45))
         self.stream = None
         self.src = None
+        self.bg = None
         if self.kind == "video":
-            self.stream = FrameStream(m["path"], tw, th, self.focus, float(start or 0), dur + 1.0)
-            first = self.stream.frame(0)
-            self.sw, self.sh = tw, th
-            self.box_now = (0, 0, tw, th)
+            sw, sh, _ = probe(m["path"])
         else:
             im = open_photo(m["path"])
             sw, sh = im.size
+        # горизонтальный/квадратный кадр: целиком по ширине экрана, вокруг — он же, размытый (без обрезки и 3× увеличения)
+        self.wide = is_wide(sw, sh, fit)
+        self.fh = min(th, int(round(tw * sh / max(1, sw)))) if self.wide else th
+        self.fy0 = max(0, min(th - self.fh, int(th * float(LOOK.get("photo_fit_y", 0.40)) - self.fh / 2))) if self.wide else 0
+        if self.kind == "video":
+            self.stream = FrameStream(m["path"], tw, th, self.focus, float(start or 0), dur + 1.0,
+                                      fit=(self.fy0, self.fh) if self.wide else None)
+            first = self.stream.frame(0)
+            self.sw, self.sh = (sw, sh) if self.wide else (tw, th)
+            self.box_now = (0, 0, self.sw, self.sh)
+            self.path_fn = lambda t: (1.0, self.focus)
+        else:
+            fw, fh = (tw, self.fh) if self.wide else (tw, th)
             # уменьшаем заранее: окно кадра чуть больше экрана с запасом на наезд — быстро и чётко
-            x0, y0, x1, y1 = cover_box(sw, sh, tw, th)
-            s = min(1.0, 1.2 * th / (y1 - y0))
+            x0, y0, x1, y1 = cover_box(sw, sh, fw, fh)
+            s = min(1.0, 1.2 * fh / (y1 - y0))
             if s < 1.0:
                 im = im.resize((max(1, int(sw * s)), max(1, int(sh * s))), Image.LANCZOS)
             self.src = Shared(im.convert("RGBA"))
             self.sw, self.sh = self.src.obj.size
-            self.path_fn = kb_path(move, self.sw, self.sh, tw, th, self.focus)
+            if self.wide:
+                self.bg = Shared(blur_fill(self.src.obj, tw, th))
+            self.path_fn = kb_path(move, self.sw, self.sh, fw, fh, self.focus)
             first = self._photo_frame(0.0)
         super().__init__(first, scale_to_resolution=th, **kw)
         self.stretch_to_fit_width(config.frame_width).stretch_to_fit_height(config.frame_height).move_to(ORIGIN)
@@ -262,6 +304,12 @@ class FullFootage(ImageMobject):
 
     def _photo_frame(self, t):
         zoom, focus = self.path_fn(t)
+        if self.wide:
+            box = cover_box(self.sw, self.sh, self.tw, self.fh, focus, zoom)
+            self.box_now = box
+            out = self.bg.obj.copy()
+            out.paste(self.src.obj.resize((self.tw, self.fh), Image.BICUBIC, box=box), (0, self.fy0))
+            return np.array(out)
         box = cover_box(self.sw, self.sh, self.tw, self.th, focus, zoom)
         self.box_now = box
         return np.array(self.src.obj.resize((self.tw, self.th), Image.BICUBIC, box=box))
@@ -281,6 +329,8 @@ class FullFootage(ImageMobject):
         x0, y0, x1, y1 = self.box_now
         fu = (u * self.sw - x0) / max(1e-6, x1 - x0)
         fv = (v * self.sh - y0) / max(1e-6, y1 - y0)
+        if self.wide:                       # кадр занимает полосу fy0…fy0+fh, вокруг — размытый фон
+            fv = (self.fy0 + fv * self.fh) / self.th
         ul, ur, dl = self.points[0], self.points[1], self.points[2]
         return ul + fu * (ur - ul) + fv * (dl - ul)
 

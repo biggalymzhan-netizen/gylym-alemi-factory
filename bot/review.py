@@ -132,8 +132,26 @@ def contact_sheet(video, out_png, fps=1, cols=8, width=270):
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", video, "-vf",
                     f"fps={fps},scale={width}:-1,drawtext=text='%{{eif\\:t\\:d}}':x=8:y=8:fontsize=22:"
                     f"fontcolor=white:box=1:boxcolor=black@0.6,tile={cols}x{rows}",
-                    "-frames:v", "1", out_png], check=True)
+                    "-frames:v", "1", *(["-q:v", "4"] if out_png.endswith(".jpg") else []), out_png], check=True)
     return out_png
+
+
+MAX_IMAGE = 4_500_000    # Claude принимает картинку до 10 МБ (после base64 — в 1,33 раза больше); берём с запасом
+
+
+def sheet_for_ai(video, tmp):
+    """Раскадровка для Claude в JPEG: с реальными фото PNG выходил больше 10 МБ, и контролёр не мог посмотреть ролик."""
+    for width, q in ((270, "4"), (270, "8"), (200, "10")):
+        path = os.path.join(tmp, f"sheet_{width}_{q}.jpg")
+        n = max(1, int(duration(video)))
+        rows = (n + 7) // 8
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", video, "-vf",
+                        f"fps=1,scale={width}:-1,drawtext=text='%{{eif\\:t\\:d}}':x=8:y=8:fontsize=22:"
+                        f"fontcolor=white:box=1:boxcolor=black@0.6,tile=8x{rows}",
+                        "-frames:v", "1", "-q:v", q, path], check=True)
+        if os.path.getsize(path) <= MAX_IMAGE:
+            return path
+    return path
 
 
 def _review_system():
@@ -169,13 +187,13 @@ def _review_system():
 
 def ai_review(video, script, tech, focus=None):
     with tempfile.TemporaryDirectory() as tmp:
-        png = contact_sheet(video, os.path.join(tmp, "sheet.png"))
-        b64 = base64.b64encode(open(png, "rb").read()).decode()
+        img = sheet_for_ai(video, tmp)
+        b64 = base64.b64encode(open(img, "rb").read()).decode()
     scenes = "\n".join(f"{i + 1}. [{sc['template']}] {json.dumps(sc.get('params', {}), ensure_ascii=False)} — «{sc['voice']}»"
                        for i, sc in enumerate(script["scenes"]))
     tech_txt = "\n".join(f"- сцена {s}: {t}" if s else f"- {t}" for s, t in tech) or "нет"
     content = [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
         {"type": "text", "text": f"Сценарий «{script.get('title', '')}»:\n{scenes}\n\nТехнические замечания:\n{tech_txt}"
          + (f"\n\nАвтопилот только что исправил сцены {', '.join(map(str, focus))}: проверь их внимательно; "
             "остальные уже проверены — там отмечай только грубое (важно)." if focus else "")},

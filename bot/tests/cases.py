@@ -1426,6 +1426,18 @@ def t5_revise(t, E):
            "изменилась фраза: голос сохранился не так")
     t.need(any("изменился текст фраз 2" in x for x in net.texts(k)), "изменилась фраза: автору не сказали, какую перезаписать")
     E.drain_renders()
+    # б2) знак препинания в фразе (а не слова) и сцены переставлены — голос остаётся при своей фразе
+    pid = E.mk("ready", voiced=True, video=True)
+    before = db.get(pid)["voices"]
+    s = copy.deepcopy(s0)
+    s["scenes"][0]["voice"] = s["scenes"][0]["voice"].rstrip("!.?") + "?"
+    s["scenes"][1], s["scenes"][2] = s["scenes"][2], s["scenes"][1]
+    net.queue[:] = [fake.answer(s)]
+    svc.revise(pid, "в первой фразе в конце вопросительный знак", "video")
+    p = db.get(pid)
+    t.need(p["stage"] == "voiced" and p["voices"][0] == before[0] and p["voices"][1] == before[2]
+           and p["voices"][2] == before[1], f"«!»→«?» или перестановка сцен сбросили голос: {p['stage']}")
+    E.drain_renders()
     # в) правка текста на этапе сценария
     pid = E.mk("review")
     old_mid = db.get(pid)["review_msg_id"]

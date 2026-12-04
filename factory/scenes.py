@@ -789,10 +789,19 @@ class Short(Scene):
             # реальный кадр на весь экран — под всем остальным
             PHOTO["on"], FOOTAGE["bg"] = False, None
             if sc.get("media"):
-                spec = sc["media"] if isinstance(sc["media"], dict) else {"id": sc["media"]}
+                spec = dict(sc["media"]) if isinstance(sc["media"], dict) else {"id": sc["media"]}
+                # метка «вот здесь» на кадре: держим её предмет в кадре (горизонтальное фото обрезается по бокам)
+                marks = [x for x in (params.get("items") or []) if isinstance(x, dict)
+                         and str(x.get("mark")) in ("bg", "фон") and isinstance(x.get("at"), (list, tuple))]
+                if marks:
+                    if not spec.get("focus"):
+                        spec["focus"] = list(marks[0]["at"])[:2]
+                    if str(spec.get("move", "auto")).lower() == "auto":
+                        spec["move"] = "zoom-in"          # панорама увела бы предмет за край
                 try:
                     f = MEDIA.FullFootage(spec.get("id"), dur=dur + 0.8, move=spec.get("move", "auto"),
-                                          focus=spec.get("focus"), start=float(spec.get("from", 0) or 0))
+                                          focus=spec.get("focus"), start=float(spec.get("from", 0) or 0),
+                                          fit=spec.get("fit", "auto"))
                     self.add(f, MEDIA.vignette())
                     PHOTO["on"], FOOTAGE["bg"] = True, f
                     if name != "scene":

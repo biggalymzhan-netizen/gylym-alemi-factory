@@ -39,6 +39,29 @@ def approved_buttons(pid):
               [("📷 Кадры", f"a|shots|{pid}"), ("⏳ Позже (/запись)", f"a|later|{pid}")])
 
 
+def voice_key(text):
+    """Слова фразы без знаков препинания, регистра и лишних пробелов: «!» → «?» голос не сбрасывает."""
+    return " ".join(re.findall(r"\w+", str(text or "").lower()))
+
+
+def match_voices(old_scenes, voices, new_scenes):
+    """Записанный голос — к новым сценам: та же фраза (по словам) на том же месте или в другом месте сценария."""
+    pool = {}
+    for i, sc in enumerate(old_scenes):
+        if i < len(voices) and voices[i]:
+            pool.setdefault(voice_key(sc.get("voice")), []).append(i)
+    used, out = set(), []
+    for i, sc in enumerate(new_scenes):
+        cand = pool.get(voice_key(sc.get("voice")), [])
+        j = i if i in cand and i not in used else next((x for x in cand if x not in used), None)
+        if j is None:
+            out.append(None)
+        else:
+            used.add(j)
+            out.append(voices[j])
+    return out
+
+
 class RenderQueue(queue.Queue):
     """Очередь сборки: превью — впереди финалов (превью 1–3 минуты, его ждут сейчас; финал — 10–25 минут)."""
 
@@ -272,9 +295,7 @@ class Service:
             self.look_change(str(lr))
         # голос сохраняем для фраз, текст которых не изменился
         old, voices = p["script"]["scenes"], list(p["voices"] or [])
-        new_voices = [voices[i] if i < len(old) and i < len(voices) and voices[i]
-                      and old[i]["voice"] == sc["voice"] else None
-                      for i, sc in enumerate(script["scenes"])]
+        new_voices = match_voices(old, voices, script["scenes"])
         had_voice = any(voices)
         was = p["stage"]
         if was == "review":
@@ -1805,9 +1826,10 @@ class Service:
             self._shots_button(pid, f"⏳ #{pid} сейчас собирается. Кадры ({len(ids)}) я сохранила — "
                                     "дождись видео и нажми «✅ Встроить все».")
             return
-        req = ("Встрой реальные кадры автора: " + "; ".join(parts) + ". Вертикальный кадр или «вау»-место — на весь "
-               "экран (поле media сцены), горизонтальный или когда рядом нужны стрелки/подписи — открыткой (элемент "
-               "media в конструкторе), можно метку mark на главном предмете. Текст фраз НЕ меняй.\nОписания кадров:\n"
+        req = ("Встрой реальные кадры автора: " + "; ".join(parts) + ". Каждый кадр — НА ВЕСЬ ЭКРАН (поле media сцены), "
+               "и горизонтальный тоже (завод покажет его целиком по ширине на размытом фоне). Открыткой (элемент media "
+               "в конструкторе) — только если рядом обязательно нужны стрелки/значки, и тогда видна с начала сцены. "
+               "Можно метку mark: \"bg\" на главном предмете. Текст фраз НЕ меняй.\nОписания кадров:\n"
                + media.catalog(ids))
         db.kv_set(f"shots_{pid}", {})
         old = db.kv_get(f"shots_btn_{pid}")
