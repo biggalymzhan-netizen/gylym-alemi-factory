@@ -158,6 +158,15 @@ class TelegramUI:
                           json={"chat_id": C.TELEGRAM_CHAT_ID, "from_chat_id": C.TELEGRAM_CHAT_ID,
                                 "message_id": message_id})
 
+    def unbutton(self, message_id):
+        """Убрать кнопки у старого сообщения (молча: если сообщение старое или удалено — не страшно)."""
+        try:
+            requests.post(f"{self.api}/editMessageReplyMarkup", timeout=15,
+                          json={"chat_id": C.TELEGRAM_CHAT_ID, "message_id": message_id,
+                                "reply_markup": {"inline_keyboard": []}})
+        except Exception as e:
+            log.warning("unbutton: %s", e)
+
     def send(self, text, buttons=None, html=False):
         text = logbuf.mask(text)[:4000]
         body = {"chat_id": C.TELEGRAM_CHAT_ID, "text": text}

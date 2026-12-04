@@ -485,7 +485,18 @@ async def t3_handlers(t, E):
         await cmd(f"#{m1}", f"→ #{p_sh}, сцена 2", reply=asks[1]["id"])
         await cmd("вот этот", "ответь его номером", reply=asks[2]["id"])
         await cmd("#99999", "Таких кадров нет", reply=asks[2]["id"])
-        await btn(f"a|shotsapply|{p_sh}", "🎨 Правлю анимацию")
+        t.need(sum("Встроить" in str(x["body"].get("reply_markup") or "") for x in net.sent()[-3:]) <= 1,
+               "📷 кнопка «Встроить» под каждым кадром (должна быть одна, под последним)")
+        # кадр ещё описывается, а «Встроить все» уже нажата → ждём и встраиваем ВСЕ одним заходом
+        await c("фото ответом, ещё не описано", M.on_photo, E.upd("message", ph(reply=asks[2]["id"])), quiet=True)
+        await btn(f"a|shotsapply|{p_sh}", "ещё описываю")
+        await btn(f"a|shotsapply|{p_sh}", "уже жду")
+        k = len(net.tg)
+        E.drain_media()
+        texts = [x["text"] for x in net.sent(k)]
+        t.need(sum("встраиваю" in x for x in texts) == 1 and any("Правлю анимацию" in x for x in texts),
+               f"📷 после описания кадра не встроила всё одним заходом: {[x[:60] for x in texts]}")
+        await btn(f"a|shotsapply|{p_sh}", "Кадров пока нет")
     await c("фото ответом на сценарий", M.on_photo,
             E.upd("message", ph(reply=db.get(p_review)["review_msg_id"])), "агент сам выберет сцену", media=True)
     # ролик из кадров, описать заново

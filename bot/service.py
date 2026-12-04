@@ -1497,6 +1497,7 @@ class Service:
                 log.error("кадр не сохранился:\n%s", traceback.format_exc())
                 db.inbox_del(iid)
                 self.ui.send(f"⚠️ Кадр не сохранился: {e}\nПодробно: /лог")
+                self._shots_resume()
             finally:
                 self.media_q.task_done()
             if self.media_q.empty():
@@ -1680,12 +1681,15 @@ class Service:
         ideas_ += [""] * (len(sc) - len(ideas_))
         self.ui.send(f"📷 #{pid}: реальные кадры к сценам.\nОТВЕТЬ фото или видео на сообщение нужной сцены (можно несколько, "
                      "можно номер из медиатеки, например «#12»). Где кадр не нужен — пропускай.\n"
-                     "Всё прислала — «✅ Встроить кадры».", kb([("✅ Встроить кадры", f"a|shotsapply|{pid}")]))
+                     "Анимация переделается ОДИН раз — когда пришлёшь все кадры и нажмёшь «✅ Встроить все».")
         for i, s_ in enumerate(sc):
             t = f"#{pid} · сцена {i + 1}/{len(sc)}\n«{s_['voice']}»\n" + (f"💡 {ideas_[i]}" if ideas_[i] else "(можно без кадра)")
             mid = self.ui.send(t)
             if mid:
                 db.kv_set(f"shot_ask_{mid}", {"pid": pid, "scene": i})
+        n = self._shots_count(pid)
+        self._shots_button(pid, f"#{pid}: когда ВСЕ кадры на месте — жми кнопку (кнопка всегда под последним сообщением о кадрах)."
+                           + (f"\nУже прикреплено: {n}." if n else ""))
 
     def shot_ask(self, msg_id):
         return db.kv_get(f"shot_ask_{msg_id}")
@@ -1707,7 +1711,10 @@ class Service:
             self._attach_shot(ask["pid"], ask["scene"], m)
 
     def _attach_shot(self, pid, scene, m):
+        """Кадр к сцене только запоминаем. Встраиваем все разом — по одной кнопке (анимация переделывается один раз)."""
         sh = db.kv_get(f"shots_{pid}") or {"scenes": {}, "any": []}
+        sh.setdefault("scenes", {})
+        sh.setdefault("any", [])
         if scene is None:
             sh["any"].append(m["id"])
             where = "агент сам выберет сцену"
@@ -1715,12 +1722,73 @@ class Service:
             sh["scenes"].setdefault(str(scene), []).append(m["id"])
             where = f"сцена {scene + 1}"
         db.kv_set(f"shots_{pid}", sh)
-        mid = self.ui.send(f"📷 {media.short(m)} → #{pid}, {where}.",
-                           kb([("✅ Встроить кадры", f"a|shotsapply|{pid}")]))
+        n, left = self._shots_count(pid), self._shots_pending(pid)
+        head = f"📷 {media.short(m)} → #{pid}, {where}.\nВсего к #{pid}: {n}" + (f", ещё описываю: {left}" if left else "") + "."
+        if pid in self._shots_waiting():
+            if left:
+                mid = self.ui.send(head + "\n⏳ Встрою все разом, как только опишу остальные.")
+                self._remember_msg(mid, [m["id"]])
+            else:
+                self._unwait(pid)
+                self._remember_msg(self.ui.send(head), [m["id"]])
+                self.apply_shots(pid)
+            return
+        mid = self._shots_button(pid, head + "\nПрисылай ещё. Когда ВСЕ кадры на месте — «✅ Встроить все».")
         self._remember_msg(mid, [m["id"]])
+
+    def _shots_count(self, pid):
+        sh = db.kv_get(f"shots_{pid}") or {}
+        return sum(len(v) for v in (sh.get("scenes") or {}).values()) + len(sh.get("any") or [])
+
+    def _shots_button(self, pid, text):
+        """Одна кнопка «Встроить все» — под последним сообщением о кадрах (со старых убираем, чтобы не нажать раньше времени)."""
+        old = db.kv_get(f"shots_btn_{pid}")
+        if old:
+            self.ui.unbutton(old)
+        n = self._shots_count(pid)
+        mid = self.ui.send(text, kb([(f"✅ Встроить все ({n})" if n else "✅ Встроить все", f"a|shotsapply|{pid}")]))
+        db.kv_set(f"shots_btn_{pid}", mid)
+        return mid
+
+    def _shot_pid(self, reply_to):
+        """К какому ролику пойдёт кадр, присланный ответом на это сообщение (None — просто в медиатеку)."""
+        if not reply_to:
+            return None
+        ask = db.kv_get(f"shot_ask_{reply_to}")
+        if ask:
+            return ask["pid"]
+        p, _ = db.by_any_msg(reply_to)
+        return p["id"] if p else None
+
+    def _shots_pending(self, pid):
+        """Сколько кадров к ролику ещё скачивается/описывается."""
+        return sum(1 for x in db.inbox_list("new") if self._shot_pid(x["reply_to"]) == pid)
+
+    def _shots_waiting(self):
+        return db.kv_get("shots_wait") or []
+
+    def _unwait(self, pid):
+        db.kv_set("shots_wait", [x for x in self._shots_waiting() if x != pid])
+
+    def _shots_resume(self):
+        """Кадр не сохранился, а «Встроить» уже нажата — встроить то, что есть, когда очередь к ролику опустела."""
+        for pid in list(self._shots_waiting()):
+            if not self._shots_pending(pid):
+                self._unwait(pid)
+                if self._shots_count(pid):
+                    self.apply_shots(pid)
 
     def apply_shots(self, pid):
         sh = db.kv_get(f"shots_{pid}") or {}
+        left = self._shots_pending(pid)
+        if pid in self._shots_waiting():
+            self.ui.send(f"⏳ #{pid}: уже жду — встрою все кадры разом, как только опишу остальные ({left}).")
+            return
+        if left:
+            db.kv_set("shots_wait", self._shots_waiting() + [pid])
+            self.ui.send(f"⏳ #{pid}: ещё описываю {left} кадр(а). Встрою ВСЕ разом, как только закончу — "
+                         "больше ничего нажимать не надо.")
+            return
         parts, ids = [], []
         for k in sorted((sh.get("scenes") or {}), key=int):
             for i in sh["scenes"][k]:
@@ -1732,11 +1800,21 @@ class Service:
         if not parts:
             self.ui.send("Кадров пока нет: ответь фото/видео на сообщение сцены.")
             return
+        p = db.get(pid)
+        if p and p["stage"] == "rendering":
+            self._shots_button(pid, f"⏳ #{pid} сейчас собирается. Кадры ({len(ids)}) я сохранила — "
+                                    "дождись видео и нажми «✅ Встроить все».")
+            return
         req = ("Встрой реальные кадры автора: " + "; ".join(parts) + ". Вертикальный кадр или «вау»-место — на весь "
                "экран (поле media сцены), горизонтальный или когда рядом нужны стрелки/подписи — открыткой (элемент "
                "media в конструкторе), можно метку mark на главном предмете. Текст фраз НЕ меняй.\nОписания кадров:\n"
                + media.catalog(ids))
         db.kv_set(f"shots_{pid}", {})
+        old = db.kv_get(f"shots_btn_{pid}")
+        if old:
+            self.ui.unbutton(old)
+            db.kv_set(f"shots_btn_{pid}", None)
+        self.ui.send(f"🎬 #{pid}: встраиваю {len(ids)} кадр(ов) одним заходом — пришлю одно новое превью.")
         self.revise(pid, req, mode="preview", auto=True)
 
     def set_model(self, arg=""):
