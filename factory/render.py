@@ -200,6 +200,146 @@ def render(job_path, quality):
         return str(sc.renderer.file_writer.movie_file_path)
 
 
+# ---------- Кэш сцен (аудит 08, шаг 7) ----------
+# Каждая сцена со своим переходом — отдельный клип; клип с тем же ключом (сцена, голос, вид, код завода, качество)
+# берётся из кэша. Правка одной сцены из 6 → собирается 1 клип вместо всего ролика. Включается /кэш в боте
+# (job["scene_cache"]); любой сбой — обычная сборка целиком.
+def _file_sig(path):
+    import hashlib
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _code_sig():
+    """Отпечаток кода завода и общего вида: поменялся — старые клипы не годятся."""
+    import glob
+    import hashlib
+    h = hashlib.sha1()
+    for f in sorted(glob.glob(os.path.join(ROOT, "factory", "*.py"))):
+        h.update(open(f, "rb").read())
+    h.update(json.dumps(_L, sort_keys=True, ensure_ascii=False).encode())
+    try:
+        import manim
+        h.update(str(manim.__version__).encode())
+    except Exception:
+        pass
+    return h.hexdigest()[:16]
+
+
+def _vdur(path, fps):
+    """Длина видео клипа ровно по числу кадров: при склейке время каждого клипа задаётся явно —
+    иначе на стыках копятся доли кадра, и к концу ролика картинка отстаёт от голоса."""
+    out = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                                   "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", path]).decode().strip()
+    return int(out.split(",")[0]) / float(fps)
+
+
+def render_cached(job_path, quality, cache_dir):
+    """Сборка по сценам с кэшем → (путь к видео, сколько сцен собрано заново, всего сцен)."""
+    import hashlib
+    import shutil
+    from factory.scenes import pick_transition
+    job = json.load(open(job_path, encoding="utf-8"))
+    scenes, n = job["scenes"], len(job["scenes"])
+    w, h = SIZES.get(quality, SIZES["final"])
+    fps = FRAME_RATE.get(quality, 30)
+    code = _code_sig()
+    os.makedirs(cache_dir, exist_ok=True)
+    media = {str(k): v for k, v in (job.get("media_files") or {}).items()}
+    msig = {}
+    for k, v in media.items():
+        pth = v.get("path") if isinstance(v, dict) else v
+        try:
+            msig[k] = [os.path.getsize(pth), int(os.path.getmtime(pth))]
+        except (OSError, TypeError):
+            msig[k] = None
+    clips, made, warns, t0 = [], 0, [], 0.0
+    for i, sc in enumerate(scenes):
+        kind = "end" if i == n - 1 else pick_transition(scenes, i)
+        keysrc = {k: v for k, v in sc.items() if k not in ("audio", "audio_file_id", "audio_path")}
+        keysrc.update(_audio=_file_sig(sc["audio"]) if sc.get("audio") else "", _i=i, _kind=kind,
+                      _q=[quality, w, h, fps], _code=code, _media=msig)
+        key = hashlib.sha1(json.dumps(keysrc, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()[:24]
+        clip, meta = os.path.join(cache_dir, key + ".mp4"), os.path.join(cache_dir, key + ".json")
+        if not (os.path.exists(clip) and os.path.exists(meta)):
+            sub = {k: v for k, v in job.items() if k != "scenes"}
+            sub.update(scenes=[sc], _single=True, _index=i, _kind=kind, _last=i == n - 1, _t0=round(t0, 3))
+            sub_path = os.path.join(BUILD, f"scene_{i}.json")
+            json.dump(sub, open(sub_path, "w", encoding="utf-8"), ensure_ascii=False)
+            from factory import scenes as SC
+            del SC.WARNINGS[:]
+            mp4 = _render_one(sub_path, quality, f"scene_{i}")
+            tmp = clip + ".part.mp4"
+            shutil.copy(mp4, tmp)
+            os.replace(tmp, clip)
+            json.dump({"warnings": list(SC.WARNINGS), "dur": _vdur(clip, fps)}, open(meta, "w", encoding="utf-8"),
+                      ensure_ascii=False)
+            made += 1
+        info = json.load(open(meta, encoding="utf-8"))
+        os.utime(clip)                                       # кэш чистится по давности использования
+        clips.append((clip, float(info.get("dur") or _vdur(clip, fps))))
+        warns += info.get("warnings") or []
+        t0 += clips[-1][1]
+    # склейка: видео — без перекодирования; звук каждой сцены — ровно по длине её видео, потом одной дорожкой
+    lst_v, lst_a = os.path.join(BUILD, "clips.txt"), os.path.join(BUILD, "audio.txt")
+    with open(lst_v, "w") as fv, open(lst_a, "w") as fa:
+        for j, (clip, d) in enumerate(clips):
+            wav = os.path.join(BUILD, f"a{j}.wav")
+            if has_audio(clip):
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", clip, "-vn", "-af",
+                                f"apad=whole_dur={d:.3f},atrim=0:{d:.3f}", "-ar", "44100", "-ac", "2", wav], check=True)
+            else:
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                                "anullsrc=r=44100:cl=stereo", "-t", f"{d:.3f}", wav], check=True)
+            fv.write(f"file '{os.path.abspath(clip)}'\nduration {d:.6f}\n")
+            fa.write(f"file '{os.path.abspath(wav)}'\n")
+    vid, aud, out = (os.path.join(BUILD, x) for x in ("joined_v.mp4", "joined_a.wav", "short.mp4"))
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst_v, "-an",
+                    "-c", "copy", vid], check=True)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", lst_a, "-c", "copy",
+                    aud], check=True)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", vid, "-i", aud, "-map", "0:v", "-map", "1:a",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", out], check=True)
+    starts, acc = [], 0.0
+    for _, d in clips:
+        starts.append(round(acc, 2))
+        acc += d
+    json.dump(warns, open(os.path.join(BUILD, "warnings.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    json.dump({"starts": starts, "end": round(acc - 0.3, 2), "cached": n - made},
+              open(os.path.join(BUILD, "timing.json"), "w", encoding="utf-8"))
+    return out, made, n
+
+
+def _render_one(job_path, quality, name):
+    """Одна сцена (кэш сцен): свой файл и своя папка Manim."""
+    from manim import tempconfig
+    w, h = SIZES.get(quality, SIZES["final"])
+    os.environ["JOB_FILE"] = job_path
+    opts = {"pixel_width": w, "pixel_height": h, "frame_width": 9, "frame_height": 16,
+            "frame_rate": FRAME_RATE.get(quality, 30), "media_dir": f"{BUILD}/media/{name}", "output_file": name,
+            "disable_caching": True, "verbosity": "WARNING", "progress_bar": "none"}
+    with tempconfig(opts):
+        from factory.scenes import Short
+        sc = Short()
+        sc.render()
+        return str(sc.renderer.file_writer.movie_file_path)
+
+
+def clean_cache(cache_dir, days=10):
+    """Клипы, которыми не пользовались N дней, — удалить. → сколько файлов удалено."""
+    import time
+    n = 0
+    for f in os.listdir(cache_dir) if os.path.isdir(cache_dir) else []:
+        p = os.path.join(cache_dir, f)
+        if os.path.isfile(p) and os.path.getmtime(p) < time.time() - days * 86400:
+            os.remove(p)
+            n += 1
+    return n
+
+
 def main():
     job_file = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("JOB_PATH", "jobs/example.json")
     if os.environ.get("JOB_JSON", "").strip() not in ("", "null", "{}"):
@@ -212,7 +352,17 @@ def main():
         if not job.get("quiet"):
             tg_message(chat, f"🎬 Собираю «{job.get('title', 'видео')}» ({'черновик' if quality == 'draft' else 'финал'})…")
         path = prepare(job)
-        video = render(path, quality)
+        video = None
+        if job.get("scene_cache"):
+            try:
+                video, made, n = render_cached(path, quality, job.get("cache_dir") or os.path.join(BUILD, "cache"))
+                print(f"SCENE_CACHE: собрано заново {made} из {n} сцен")
+            except Exception:
+                traceback.print_exc()
+                print("SCENE_CACHE: не вышло — собираю целиком")
+                video = None
+        if not video:
+            video = render(path, quality)
         music = pick_music(job)
         if music:
             mixed = os.path.join(BUILD, "short_music.mp4")

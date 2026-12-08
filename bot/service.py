@@ -1031,13 +1031,41 @@ class Service:
         title = p["script"]["title"]
         files = media.media_files(media.ids_in_script(p["script"]))
         music = self.music_for(p)
+        cache = {"scene_cache": bool(db.kv_get("scene_cache", False)), "cache_dir": self.SCENE_CACHE}
         if preview:
             # превью не отправляет видео само: сначала его проверит контролёр (и автопилот, если включён)
             return {"title": title, "chat_id": "", "quality": "draft", "music": music,
-                    "quiet": True, "scenes": scenes, "media_files": files}
+                    "quiet": True, "scenes": scenes, "media_files": files, **cache}
         # финал завод тоже не отправляет: отправляет бот — с таймаутом, повторами и сжатием больше 48 МБ
         return {"title": title, "chat_id": "", "quality": "final", "quiet": True, "scenes": scenes,
-                "media_files": files, "music": music}
+                "media_files": files, "music": music, **cache}
+
+    SCENE_CACHE = os.path.join(C.DATA, "scene_cache")
+
+    def scene_cache(self, arg=""):
+        """/кэш — кэш сцен: вкл / выкл / очистить. При правке пересобираются только изменённые сцены."""
+        a = (arg or "").strip().lower()
+        if a in ("вкл", "on", "1", "да", "включить"):
+            db.kv_set("scene_cache", True)
+        elif a in ("выкл", "off", "0", "нет", "выключить"):
+            db.kv_set("scene_cache", False)
+        elif a in ("очистить", "clear", "сброс"):
+            shutil.rmtree(self.SCENE_CACHE, ignore_errors=True)
+            self.ui.send("🧹 Кэш сцен очищен — следующие видео соберутся целиком.")
+            return
+        on = bool(db.kv_get("scene_cache", False))
+        size = n = 0
+        if os.path.isdir(self.SCENE_CACHE):
+            for f in os.listdir(self.SCENE_CACHE):
+                if f.endswith(".mp4"):
+                    n += 1
+                    size += os.path.getsize(os.path.join(self.SCENE_CACHE, f))
+        self.ui.send("♻️ Кэш сцен: " + ("ВКЛЮЧЁН — при правке пересобираются только изменённые сцены, остальные "
+                                       "берутся готовыми (финал после правки одной сцены — в разы быстрее)."
+                                       if on else "выключен — каждое видео собирается целиком.")
+                     + f"\nВ кэше: {n} сцен, {size / 1e6:.0f} МБ (неиспользуемые удаляются через 10 дней)."
+                     + "\n/кэш вкл · /кэш выкл · /кэш очистить"
+                     + ("\nЕсли на стыках сцен что-то не так — /кэш выкл и пришли Claude /лог сборка." if on else ""))
 
     def _final_msg(self, pid, title):
         """Подпись и кнопки под финальным видео."""
@@ -2280,6 +2308,11 @@ class Service:
             if f.startswith("tmp_") and os.path.isfile(p) and os.path.getmtime(p) < edge:
                 os.remove(p)
                 gone += 1
+        try:                                          # кэш сцен: клипы, которыми не пользовались 10 дней
+            from factory import render as FR
+            gone += FR.clean_cache(self.SCENE_CACHE, 10)
+        except Exception as e:
+            log.warning("кэш сцен: %s", e)
         vdir = os.path.join(C.DATA, "voices")          # дубли голоса: нужны, пока ролик не опубликован
         if os.path.isdir(vdir):
             keep = {voice_file(v["file_id"]) for p in db.list_stage("approved", "voiced", "rendering", "ready")

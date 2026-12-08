@@ -777,17 +777,20 @@ class Short(Scene):
         job = json.load(open(os.environ.get("JOB_FILE", "build/job.json"), encoding="utf-8"))
         MEDIA.LIB.update({str(k): v for k, v in (job.get("media_files") or {}).items()})
         bg, stars = gradient_bg(), starfield()
+        stars.t = float(job.get("_t0", 0) or 0)     # кэш сцен: звёзды мерцают с того же места ролика
         self.add(bg, stars)
+        single = bool(job.get("_single"))            # кэш сцен: одна сцена ролика со своим переходом
         starts = []                                  # реальная секунда начала каждой сцены — для контролёра
         for i, sc in enumerate(job["scenes"]):
             starts.append(round(float(self.renderer.time), 2))
+            num = int(job.get("_index", 0)) + 1 if single else i + 1    # номер сцены в ролике
             dur = float(sc.get("dur", 3))
             if sc.get("audio") and os.path.exists(sc["audio"]):
                 self.add_sound(sc["audio"])
             name = sc.get("template")
             params = dict(sc.get("params") or {})
             params["_sub"] = sc.get("sub", "")
-            params["_scene"] = i + 1
+            params["_scene"] = num
             # реальный кадр на весь экран — под всем остальным
             PHOTO["on"], FOOTAGE["bg"] = False, None
             if sc.get("media"):
@@ -809,13 +812,13 @@ class Short(Scene):
                     if name != "scene":
                         params, name = footage_params(name, params), "scene"
                 except Exception as e:
-                    warn(f"сцена {i + 1}: кадр {spec.get('id')} не показался ({e})")
+                    warn(f"сцена {num}: кадр {spec.get('id')} не показался ({e})")
             sub = karaoke_subtitle(sc.get("sub", ""), dur) if sc.get("sub") else VGroup()
             self.add_foreground_mobject(sub)
             TALK.scene_start(self, sc.get("mouth") or TALK.envelope_from_text(sc.get("sub", ""), dur))
             fn = TEMPLATES.get(name, t_show)
             if name not in TEMPLATES:
-                warn(f"сцена {i + 1}: нет шаблона «{name}» — показал как «show»")
+                warn(f"сцена {num}: нет шаблона «{name}» — показал как «show»")
             t0 = self.renderer.time
             before = set(map(id, self.mobjects))
             try:
@@ -824,7 +827,7 @@ class Short(Scene):
                 # шаблон сломался — убираем его остатки и показываем запасную сцену, ролик всё равно соберётся
                 import traceback
                 traceback.print_exc()
-                warn(f"сцена {i + 1} ({name}): ошибка «{e}» — показана запасная сцена")
+                warn(f"сцена {num} ({name}): ошибка «{e}» — показана запасная сцена")
                 self.remove(*[m for m in self.mobjects if id(m) not in before and m is not sub])
                 t_fallback(self, params, dur)
             used = self.renderer.time - t0          # сколько секунд реально заняла анимация
@@ -835,12 +838,12 @@ class Short(Scene):
             for m in rest:
                 for f in m.get_family():
                     f.clear_updaters()
-            last = i == len(job["scenes"]) - 1
+            last = bool(job.get("_last")) if single else i == len(job["scenes"]) - 1
             if rest:
                 if last:
                     self.play(*[FadeOut(m) for m in rest], run_time=0.5)
                 else:
-                    kind = pick_transition(job["scenes"], i)
+                    kind = job.get("_kind") if single else pick_transition(job["scenes"], i)
                     if kind != "cut":
                         self.add_sound(whoosh_path(), gain=-12 if kind == "slide" else -9)
                     TRANSITIONS[kind](_Speed(self), rest)
@@ -848,7 +851,8 @@ class Short(Scene):
             self.foreground_mobjects = []
             MEDIA.close_all()
             PHOTO["on"], FOOTAGE["bg"] = False, None
-        self.wait(0.3)
+        if not single or job.get("_last"):
+            self.wait(0.3)
         try:
             out = os.path.join(os.environ.get("BUILD_DIR", "build"), "warnings.json")
             json.dump(WARNINGS, open(out, "w", encoding="utf-8"), ensure_ascii=False)

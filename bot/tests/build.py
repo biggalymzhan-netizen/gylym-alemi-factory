@@ -5,6 +5,7 @@
 7 — контролёр: технические проверки без ИИ, раскадровка для Claude и его разбор (записанный ответ).
 """
 import json
+import re
 import os
 import subprocess
 import sys
@@ -139,6 +140,55 @@ def t7_review(t, S, net):
     t.note(f"технических замечаний {len(tech)}, с Claude — {len(res2.get('issues', []))}")
 
 
+def t21_scene_cache(t, S):
+    """Кэш сцен (аудит 08, шаг 7): 5 сцен по клипам → правка одной → собирается 1 клип; звук и видео одной длины."""
+    root = os.getcwd()
+    job = json.load(open(JOB, encoding="utf-8"))
+    for f in job.get("media_files", {}).values():
+        f["path"] = os.path.join(root, f["path"])
+    for sc in job["scenes"]:
+        if sc.get("audio_path"):
+            sc["audio_path"] = os.path.join(root, sc["audio_path"])
+    voiced = next((i for i, sc in enumerate(job["scenes"]) if sc.get("audio_path")), 0)
+    pick = sorted({0, 1, 2, voiced, len(job["scenes"]) - 1})
+    job["scenes"] = [job["scenes"][i] for i in pick]
+    work = tempfile.mkdtemp(prefix="t21-", dir=os.environ.get("DATA_DIR") or None)
+    job.update(scene_cache=True, cache_dir=os.path.join(work, "cache"))
+
+    def build(tag, j):
+        jp, out, b = os.path.join(work, tag + ".json"), os.path.join(work, tag + ".mp4"), os.path.join(work, "b_" + tag)
+        json.dump(j, open(jp, "w", encoding="utf-8"), ensure_ascii=False)
+        env = dict(os.environ, VIDEO_OUT=out, BUILD_DIR=b, TELEGRAM_BOT_TOKEN="", PYTHONDONTWRITEBYTECODE="1")
+        r = subprocess.run([sys.executable, "-m", "factory.render", jp], cwd=root, env=env, capture_output=True,
+                           text=True, timeout=RENDER_TIMEOUT)
+        made = re.search(r"SCENE_CACHE: собрано заново (\d+) из (\d+)", r.stdout or "")
+        if r.returncode != 0 or not os.path.exists(out):
+            t.bad(f"{tag}: сборка упала: " + _essence(r.stdout, r.stderr)[-300:])
+            return None, None, None
+        info = _probe(out)
+        d = {s_.get("codec_type"): float(s_.get("duration") or 0) for s_ in info.get("streams", [])}
+        timing = json.load(open(os.path.join(b, "timing.json"), encoding="utf-8"))
+        return (int(made.group(1)) if made else None), d, timing
+
+    t0 = time.time()
+    made1, d1, tm1 = build("c1", job)
+    if d1 is None:
+        return
+    t.need(made1 == len(pick), f"первая сборка с кэшем: собрано {made1} из {len(pick)} (или кэш не включился)")
+    t.need(abs(d1.get("video", 0) - d1.get("audio", 0)) < 0.25, f"звук {d1.get('audio')} и видео {d1.get('video')} разной длины")
+    t.need(len(tm1.get("starts", [])) == len(pick), "timing.json по кэшу не сходится")
+    j2 = json.loads(json.dumps(job))
+    j2["scenes"][1].setdefault("params", {})["emotion"] = "laugh"
+    t1 = time.time()
+    made2, d2, tm2 = build("c2", j2)
+    if d2 is None:
+        return
+    t.need(made2 == 1, f"после правки одной сцены собрано {made2} сцен вместо 1")
+    t.need(abs(d2.get("video", 0) - d1.get("video", 0)) < 0.2 and tm2.get("starts") == tm1.get("starts"),
+           "после правки длина или границы сцен сдвинулись")
+    t.note(f"{len(pick)} сцен: с кэшем {t1 - t0:.0f} с, правка одной сцены — {time.time() - t1:.0f} с")
+
+
 def run_group(run, fail_all):
     net = fake.Net()
     fake.install(net)
@@ -146,3 +196,4 @@ def run_group(run, fail_all):
     S = {}
     run(6, t6_render, S)
     run(7, t7_review, S, net)
+    run(21, t21_scene_cache, S)
