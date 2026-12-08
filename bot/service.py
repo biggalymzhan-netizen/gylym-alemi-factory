@@ -39,6 +39,19 @@ def approved_buttons(pid):
               [("📷 Кадры", f"a|shots|{pid}"), ("⏳ Позже (/запись)", f"a|later|{pid}")])
 
 
+def voice_file(file_id):
+    """Где на сервере лежит дубль голоса (бот скачивает его при приёме — завод берёт отсюда, не из Telegram)."""
+    import hashlib
+    return os.path.join(C.DATA, "voices", hashlib.sha1(str(file_id).encode()).hexdigest()[:20] + ".oga")
+
+
+def take_secs(v):
+    """Длительность дубля в секундах: точная (ffprobe при приёме) или целая от Telegram."""
+    if not v:
+        return 0.0
+    return float(v.get("secs") or v.get("duration") or 0)
+
+
 def voice_key(text):
     """Слова фразы без знаков препинания, регистра и лишних пробелов: «!» → «?» голос не сбрасывает."""
     return " ".join(re.findall(r"\w+", str(text or "").lower()))
@@ -83,20 +96,27 @@ class Service:
         self.queued = set()          # (pid, kind) уже в очереди — второй раз не ставим
         self.active = None           # что собирается прямо сейчас
         self.lock = threading.RLock()
+        self._rev_mutex = threading.Lock()   # правки: одна за раз на ролик, пришедшие во время правки — следом одной
+        self._revising, self._rev_pending, self._plocks = set(), {}, {}
         self.media_q = queue.Queue()
         self.media_batch = []
         db.init()
         media.init()
         threading.Thread(target=self._render_worker, daemon=True).start()
         threading.Thread(target=self._media_worker, daemon=True).start()
-        # недособранные после перезапуска — снова в очередь
-        for p in db.list_stage("voiced", "rendering"):
-            db.update(p["id"], stage="voiced")
-            self.renders.put((p["id"], "final"))
+        self._resume_finals()
         # запись после перезапуска сама не продолжается: просьба фразы осталась выше «🟢 Бот запущен».
         # /запись покажет, какую фразу записывать (и не начнёт другой ролик, пока собирается видео)
         db.kv_set("session", None)
         self._recover()
+
+    def _resume_finals(self):
+        """Недособранные после перезапуска — снова в очередь (кроме тех, что после правки ждут «🏭 Собрать финал»)."""
+        for p in db.list_stage("voiced", "rendering"):
+            if p["stage"] == "voiced" and db.kv_get(f"hold_{p['id']}"):
+                continue
+            db.update(p["id"], stage="voiced")
+            self._queue_final(p["id"])
 
     def _recover(self):
         """После перезапуска: оборванные сценарии — отменить с кнопкой «заново», присланные кадры — дописать."""
@@ -264,10 +284,62 @@ class Service:
         self.ui.send("🎨 Объекты, которых не хватало агенту (дорисовать в следующее обновление):\n" +
                      ("\n".join(f"• {m}" for m in have) if have else "пока пусто"))
 
+    def _plock(self, pid):
+        """Замок ролика: правка автора и автопилот не пишут сценарий одновременно (иначе одна правка теряется)."""
+        with self._rev_mutex:
+            return self._plocks.setdefault(pid, threading.RLock())
+
     def revise(self, pid, request, mode="script", auto=False):
-        """Правка ответом. mode: 'script' — на сценарий, 'preview'/'video' — правка анимации."""
-        with self._task(f"правлю #{pid}"):
-            return self._revise(pid, request, mode, auto)
+        """Правка ответом. mode: 'script' — на сценарий, 'preview'/'video' — правка анимации.
+        Пока правка идёт, новые замечания к тому же ролику не теряются: копятся и выполняются следом ОДНОЙ правкой."""
+        with self._rev_mutex:
+            busy = pid in self._revising
+            if busy:
+                self._rev_pending.setdefault(pid, []).append((request, mode, auto))
+            else:
+                self._revising.add(pid)
+        if busy:
+            self.ui.send(f"📝 #{pid}: ещё делаю прошлую правку — это замечание выполню сразу после неё "
+                         "(если их несколько — одной правкой).")
+            return
+        try:
+            with self._task(f"правлю #{pid}"):
+                while True:
+                    with self._plock(pid):
+                        self._revise(pid, request, mode, auto)
+                    with self._rev_mutex:
+                        pend = self._rev_pending.pop(pid, [])
+                        if not pend:
+                            self._revising.discard(pid)
+                            return
+                        request, mode, auto, rest = self._merge_remarks(pend)
+                        if rest:
+                            self._rev_pending[pid] = rest
+        except BaseException:
+            with self._rev_mutex:
+                self._revising.discard(pid)
+                lost = self._rev_pending.pop(pid, [])
+            if lost:
+                self.ui.send(f"⚠️ #{pid}: правка не удалась, следующие замечания ({len(lost)}) не выполнены — "
+                             "пришли их ещё раз ответом на видео.")
+            raise
+
+    @staticmethod
+    def _merge_remarks(pend):
+        """Подряд идущие замечания одного вида (анимация / текст) — в одну просьбу; остальные — следующим кругом."""
+        vis = lambda m: m in ("preview", "video")
+        group = [pend[0]]
+        for x in pend[1:]:
+            if vis(x[1]) != vis(pend[0][1]):
+                break
+            group.append(x)
+        rest = pend[len(group):]
+        if len(group) == 1:
+            return group[0] + (rest,)
+        mode = "video" if any(m == "video" for _, m, _ in group) else group[0][1]
+        req = "Несколько замечаний подряд — выполни ВСЕ:\n" + "\n".join(f"{i + 1}) {r}" for i, (r, _, _) in
+                                                                       enumerate(group))
+        return req, mode, all(a for _, _, a in group), rest
 
     def _revise(self, pid, request, mode="script", auto=False):
         p = db.get(pid)
@@ -280,11 +352,11 @@ class Service:
         visual = mode in ("preview", "video")
         self.ui.send(f"🎨 Правлю анимацию #{pid}…" if visual else f"✏️ Переписываю #{pid}…")
         try:
+            rk = f"remarks_{pid}" if visual else f"tremarks_{pid}"
             with agent.purpose(pid=pid):
                 script, msgs = agent.revise(p["messages"], (agent.VISUAL_PREFIX + request) if visual else request,
-                                            p["script"], db.kv_get(f"remarks_{pid}", []) or [])
-            if visual:
-                db.kv_set(f"remarks_{pid}", ((db.kv_get(f"remarks_{pid}", []) or []) + [request])[-6:])
+                                            p["script"], db.kv_get(rk, []) or [])
+            db.kv_set(rk, ((db.kv_get(rk, []) or []) + [request])[-6:])
         except Exception as e:
             self.ui.send(f"⚠️ #{pid}: {e}\nПодробно: /лог")
             return
@@ -298,6 +370,7 @@ class Service:
         new_voices = match_voices(old, voices, script["scenes"])
         had_voice = any(voices)
         was = p["stage"]
+        held = False
         if was == "review":
             mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
             db.update(pid, script=script, messages=msgs, review_msg_id=mid, voices=new_voices)
@@ -309,18 +382,20 @@ class Service:
                 sheets.set_status(p["row"], "Озвучка")
                 self.ui.send(f"🎙 В #{pid} изменился текст фраз {changed} — перезапиши только их (кнопка ниже "
                              "или /запись). Остальной голос сохранён.", kb([("🎙 Перезаписать их", f"a|rec|{pid}")]))
-        else:   # озвучен полностью, голос подходит — сразу пересобрать
+        else:   # озвучен полностью, голос подходит — быстрое превью С ГОЛОСОМ, финал 1080p — кнопкой (аудит 08, шаг 1)
             mid = self.ui.send(agent.format_script(script, pid))
             db.update(pid, stage="voiced", script=script, messages=msgs, review_msg_id=mid, voices=new_voices)
-            self._queue_final(pid)
-            self.ui.send(f"🏭 #{pid}: голос прежний — пересобираю видео с новой анимацией (5–10 минут).")
-            return
+            db.kv_set(f"hold_{pid}", True)        # финал ждёт «🏭 Собрать финал» (и после перезапуска тоже)
+            self.ui.send(f"👀 #{pid}: голос прежний — сначала быстрое превью с голосом (2–4 минуты), тайминг как "
+                         "в финале. Понравится — «🏭 Собрать финал» под ним (1080p, 10–25 минут).")
+            held = True
         if visual:
             db.kv_set(f"last_remark_{pid}", request)
             if not auto and not request.startswith("Исправь по замечаниям контролёра"):
                 self.ui.send("📌 Если это пожелание для ВСЕХ роликов — запомню как правило, и повторять его не придётся.",
                              kb([("📌 Сделать правилом", f"a|rule|{pid}")]))
-            self.preview(pid)
+        if visual or held:
+            self.preview(pid, quiet=held)
 
     def batch(self, n):
         busy_rows = {p["row"] for p in db.list_stage("writing", "review", "approved", "voiced",
@@ -811,7 +886,7 @@ class Service:
         db.kv_set("session", None)
         self._queue_final(pid)
         n = sum(1 for x in db.list_stage("approved") if x["id"] != pid)
-        self.ui.send(f"🏭 #{pid} озвучен полностью — собираю видео (5–10 минут). Пришлю его с проверкой "
+        self.ui.send(f"🏭 #{pid} озвучен полностью — собираю видео 1080p (обычно 10–25 минут). Пришлю его с проверкой "
                      "контролёра — поправим, если нужно.\n"
                      + (f"Следующий ролик запишем после: кнопка «🎙 Следующий ролик» будет под проверкой "
                         f"(ждут записи: {n})." if n else "Больше одобренных роликов для записи нет."))
@@ -847,12 +922,12 @@ class Service:
         voices = list(p["voices"] or [])
         while len(voices) < len(p["script"]["scenes"]):
             voices.append(None)
-        voices[idx] = {"file_id": file_id, "duration": duration}
+        lvl, secs = self._take(file_id)
+        voices[idx] = {"file_id": file_id, "duration": duration, **({"secs": secs} if secs else {})}
         words = len(p["script"]["scenes"][idx]["voice"].split())
         notes = []
         if duration > words * 0.9 + 4:
             notes.append("длинновато — можно бодрее")
-        lvl = self._take_level(file_id)
         if lvl:
             notes.append(lvl)
         note = f" ({'; '.join(notes)})" if notes else ""
@@ -864,21 +939,42 @@ class Service:
         else:
             self._next()
 
-    def _take_level(self, file_id):
-        """Скачать дубль и проверить громкость: тихо / перегруз. Ошибки сети — молча пропускаем."""
+    def _take(self, file_id):
+        """Скачать дубль (сохраняется в data/voices — завод потом не качает его из Telegram), проверить громкость
+        (тихо / перегруз) и точную длину. Ошибки сети — молча пропускаем: завод скачает сам. → (замечание, секунды)."""
         import requests
-        import tempfile
+        dst = voice_file(file_id)
         try:
-            api = f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}"
-            path = requests.get(f"{api}/getFile", params={"file_id": file_id}, timeout=20).json()["result"]["file_path"]
-            data = requests.get(f"https://api.telegram.org/file/bot{C.TELEGRAM_BOT_TOKEN}/{path}", timeout=30).content
-            with tempfile.NamedTemporaryFile(suffix=".oga") as f:
-                f.write(data)
-                f.flush()
-                return review.voice_take_check(f.name)
+            if not os.path.exists(dst):
+                api = f"https://api.telegram.org/bot{C.TELEGRAM_BOT_TOKEN}"
+                path = requests.get(f"{api}/getFile", params={"file_id": file_id}, timeout=20).json()["result"]["file_path"]
+                data = requests.get(f"https://api.telegram.org/file/bot{C.TELEGRAM_BOT_TOKEN}/{path}", timeout=30).content
+                if not data:
+                    raise ValueError("пустой файл")
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with open(dst + ".part", "wb") as f:
+                    f.write(data)
+                os.replace(dst + ".part", dst)
+        except Exception as e:
+            log.warning("дубль не скачался: %s", e)
+            return "", None
+        secs = None
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", dst],
+                                 capture_output=True, text=True, timeout=30).stdout.strip()
+            secs = round(float(out), 2) if out and float(out) > 0 else None
+        except Exception as e:
+            log.warning("длина дубля: %s", e)
+        try:
+            lvl = review.voice_take_check(dst)
         except Exception as e:
             log.warning("take level: %s", e)
-            return ""
+            lvl = ""
+        return lvl, secs
+
+    def _take_level(self, file_id):
+        """Старое имя (для совместимости): только замечание о громкости."""
+        return self._take(file_id)[0]
 
     def redo(self, pid, idx):
         p = db.get(pid)
@@ -907,9 +1003,15 @@ class Service:
         scenes = []
         for i, sc in enumerate(p["script"]["scenes"]):
             v = voices[i] if i < len(voices) else None
-            d = {"template": sc["template"], "sub": sc["voice"], "params": sc.get("params", {}),
-                 "audio_file_id": "" if preview or not v else v["file_id"]}
-            if preview:
+            d = {"template": sc["template"], "sub": sc["voice"], "params": sc.get("params", {}), "audio_file_id": ""}
+            if v and v.get("file_id"):
+                # голос — и в превью (тайминг как в финале); файл с сервера, если бот его уже скачал
+                local = voice_file(v["file_id"])
+                if os.path.exists(local):
+                    d["audio_path"] = local
+                else:
+                    d["audio_file_id"] = v["file_id"]
+            elif preview:
                 rate = self._speech_rate()
                 if rate:                     # тайминг превью по твоему реальному темпу речи
                     d["dur"] = round(0.5 + rate * len(sc["voice"]), 2)
@@ -944,8 +1046,8 @@ class Service:
         secs, voices = 0.0, list(p["voices"] or [])
         for i, sc in enumerate(p["script"]["scenes"]):
             v = voices[i] if i < len(voices) else None
-            if not preview and v and v.get("duration"):
-                secs += float(v["duration"])
+            if v and take_secs(v):
+                secs += take_secs(v)
             else:
                 secs += 0.45 * len(str(sc.get("voice", "")).split()) + 1
             secs += 0.4                                        # переход
@@ -974,8 +1076,8 @@ class Service:
         secs = chars = 0
         for p in db.list_stage("voiced", "rendering", "ready", "published")[-15:]:
             for sc, v in zip(p["script"]["scenes"], p["voices"] or []):
-                if v and v.get("duration"):
-                    secs += v["duration"]
+                if v and take_secs(v):
+                    secs += take_secs(v)
                     chars += len(sc["voice"])
         return secs * 0.88 / chars if chars > 200 else None
 
@@ -1015,10 +1117,14 @@ class Service:
         p = db.get(pid)
         if not p or p["stage"] not in ("review", "approved", "voiced", "ready"):
             return
-        busy = (pid, "preview") in self.queued or (auto_round == 0 and self.active == (pid, "preview"))
-        if busy:
-            if not quiet:
-                self.ui.send(f"⏳ Превью #{pid} уже собирается — пришлю, как будет готово.")
+        if (pid, "preview") in self.queued:
+            if not quiet:      # задание читает сценарий в момент сборки — эта правка в нём будет
+                self.ui.send(f"⏳ Превью #{pid} уже в очереди — соберу его сразу с этой правкой.")
+            return
+        if auto_round == 0 and self.active == (pid, "preview"):
+            if not quiet:      # собирается старая версия: её не покажу, сразу соберу новую (after_preview)
+                self.ui.send(f"⏳ Превью #{pid} сейчас собирается со старой версией — его не пришлю, "
+                             "сразу соберу новое с этой правкой.")
             return
         if auto_round == 0:
             db.kv_set(f"auto_log_{pid}", [])
@@ -1029,8 +1135,9 @@ class Service:
         with self.renders.mutex:
             wait = next((i for i, it in enumerate(self.renders.queue) if it[0] == pid and it[1] == "preview"), 0)
         wait += 1 if self.active else 0
-        rounds = self.autopilot_rounds()
-        self.ui.send(f"👀 Собираю превью #{pid} без голоса (1–3 минуты"
+        rounds = self.autopilot_rounds() if p["stage"] in ("review", "approved") else 0
+        voiced = any(p["voices"] or [])
+        self.ui.send(f"👀 Собираю превью #{pid} " + ("с голосом (2–4 минуты" if voiced else "без голоса (1–3 минуты")
                      + (f", перед ним в очереди: {wait}" if wait > 0 else "") + ")…"
                      + (f"\n🤖 Автопилот: контролёр проверит и при важных замечаниях исправит сам (до {rounds} кругов) "
                         "— пришлю уже готовое." if rounds else ""))
@@ -1047,11 +1154,13 @@ class Service:
                 return
             if compilation.meta(pid):                 # сборник по уроку — своя сборка 16:9 (шаг 11)
                 return self._render_compilation(pid)
+            db.kv_set(f"hold_{pid}", None)
             db.update(pid, stage="rendering")
         work = os.path.join(C.DATA, "build", f"{pid}-{kind}")
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work, exist_ok=True)
         job_path = os.path.join(work, "job.json")
+        made = self.build_print(p)          # с какой версией сценария и голоса собираем
         json.dump(self._job(p, preview), open(job_path, "w", encoding="utf-8"), ensure_ascii=False)
         out = os.path.join(work, "preview.mp4") if preview else os.path.join(C.VIDEOS_DIR, f"{pid}.mp4")
         env = dict(os.environ, VIDEO_OUT=out, BUILD_DIR=os.path.join(work, "b"))
@@ -1075,7 +1184,7 @@ class Service:
         warnings = self._factory_warnings(os.path.join(work, "b", "warnings.json"))
         job_done = os.path.join(work, "b", "job.json")
         if ok and preview:
-            self.after_preview(pid, out, job_done, warnings, auto_round)
+            self.after_preview(pid, out, job_done, warnings, auto_round, made=made)
             shutil.rmtree(work, ignore_errors=True)
         elif ok:
             now = (db.get(pid) or {}).get("stage")
@@ -1197,9 +1306,16 @@ class Service:
             self.ui.send(f"⚠️ #{pid}: снова не ушло ({self.last_send_error[:200]}).",
                          kb([("📨 Отправить ещё раз", f"a|resend|{pid}")]))
 
-    def after_preview(self, pid, video, job_path, warnings, rnd=0):
+    def after_preview(self, pid, video, job_path, warnings, rnd=0, made=None):
         """Превью собрано: контролёр смотрит; автопилот исправляет важное сам; автору — готовый результат."""
         p = db.get(pid)
+        if made and p and self.build_print(p) != made:
+            # пока собиралось, пришла правка (или новый дубль): это превью устарело — не проверяем и не шлём
+            log.info("превью #%s устарело — собираю заново", pid)
+            if p["stage"] in ("review", "approved", "voiced", "ready"):
+                self.ui.send(f"🔄 #{pid}: превью собралось до последней правки — не показываю, собираю заново с ней.")
+                self._requeue_preview(pid)
+            return
         rounds = self.autopilot_rounds()
         res = self._review(pid, video, job_path, warnings, focus=db.kv_get(f"focus_{pid}") if rnd else None)
         if res is not None and not review.important(res) and not res.get("ai_failed") and db.kv_get("review_ai", True):
@@ -1212,16 +1328,28 @@ class Service:
             db.kv_set(f"auto_log_{pid}", log_)
             self.ui.send(f"🤖 #{pid}: контролёр нашёл важное ({len(review.important(res))}) — исправляю сам, "
                          f"круг {rnd + 1} из {rounds}…")
-            if self._silent_fix(pid, review.fix_request(res)):
+            fixed = self._silent_fix(pid, review.fix_request(res), made=made)
+            if fixed is None:            # пока контролёр смотрел, автор прислала правку — проверка уже не про то
+                self.ui.send(f"🔄 #{pid}: пришла твоя правка — собираю превью заново с ней.")
+                self._requeue_preview(pid)
+                return
+            if fixed:
                 self.preview(pid, auto_round=rnd + 1, quiet=True)
                 return
         # отправляем превью автору
         p = db.get(pid)
+        full = p["stage"] in ("voiced", "ready") and self._missing(p) is None
         nxt = ([{"text": "✅ Одобрить", "callback_data": f"a|approve|{pid}"}] if p["stage"] == "review" else
-               [{"text": "🎙 Записать", "callback_data": f"a|rec|{pid}"}] if p["stage"] == "approved" else [])
-        cap = (f"👀 Превью #{pid} «{p['script']['title']}» — без голоса, тайминг примерный.\n"
-               "🎨 Правка анимации — ОТВЕТЬ на это видео текстом своими словами: что убрать, добавить, увеличить, "
-               "когда появиться, что во что превратиться.")
+               [{"text": "🎙 Записать", "callback_data": f"a|rec|{pid}"}] if p["stage"] == "approved" else
+               [{"text": "🏭 Собрать финал", "callback_data": f"a|final|{pid}"}] if full else [])
+        some = any(p["voices"] or [])
+        cap = (f"👀 Превью #{pid} «{p['script']['title']}» — "
+               + ("с голосом, тайминг как в финале (540p).\n" if full else
+                  "голос там, где уже записан; остальное — тайминг примерный.\n" if some else
+                  "без голоса, тайминг примерный.\n")
+               + "🎨 Правка анимации — ОТВЕТЬ на это видео текстом своими словами: что убрать, добавить, увеличить, "
+               "когда появиться, что во что превратиться."
+               + ("\n🏭 Всё хорошо — «Собрать финал» (1080p, 10–25 минут)." if full else ""))
         mid = self._send_video(video, cap, {"inline_keyboard": [nxt]} if nxt else None)
         if mid:
             db.update(pid, preview_msg_id=mid)
@@ -1232,8 +1360,16 @@ class Service:
         fixed = db.kv_get(f"auto_log_{pid}", []) or []
         self._show_review(pid, res, "preview", fixed)
 
-    def _silent_fix(self, pid, request):
-        """Правка анимации без сообщений автору (для автопилота). Текст фраз не меняется."""
+    def _silent_fix(self, pid, request, made=None):
+        """Правка анимации без сообщений автору (для автопилота). Текст фраз не меняется.
+        made — отпечаток версии, которую смотрел контролёр: если ролик с тех пор изменился — None (не правим)."""
+        with self._plock(pid):
+            p = db.get(pid)
+            if made and p and self.build_print(p) != made:
+                return None
+            return self.__silent_fix(pid, request)
+
+    def __silent_fix(self, pid, request):
         p = db.get(pid)
         try:
             with agent.purpose("автопилот", pid):
@@ -1264,6 +1400,22 @@ class Service:
         import hashlib
         vis = [{k: v for k, v in sc.items() if k != "voice"} for sc in (script or {}).get("scenes", [])]
         return hashlib.sha1(json.dumps(vis, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+
+    @staticmethod
+    def build_print(p):
+        """Отпечаток того, из чего собирается видео: сцены целиком (с текстом) и дубли голоса."""
+        import hashlib
+        voices = [(v or {}).get("file_id") for v in (p.get("voices") or [])]
+        raw = json.dumps([(p.get("script") or {}).get("scenes", []), voices], ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+    def _requeue_preview(self, pid):
+        """Превью — ещё раз в очередь (из потока сборки: обычный preview() считает его «уже собирается»)."""
+        if (pid, "preview") in self.queued:
+            return
+        db.kv_set(f"auto_log_{pid}", [])
+        self.queued.add((pid, "preview"))
+        self.renders.put((pid, "preview", 0))
 
     def _review(self, pid, video, job_path, warnings=None, final=False, focus=None):
         p = db.get(pid)
@@ -1390,12 +1542,24 @@ class Service:
         self.ui.send(f"🎨 Готово:\n{diff}\n{ans.get('comment', '')}\nДействует со следующего превью/видео. "
                      "/вид — все настройки, /вид сброс — вернуть как было.")
 
-    def rebuild(self, pid):
+    def rebuild(self, pid, text=None):
         p = db.get(pid)
         if p and p["stage"] in ("voiced", "ready") and self._missing(p) is None:
+            db.kv_set(f"hold_{pid}", None)
             db.update(pid, stage="voiced")
             self._queue_final(pid)
-            self.ui.send(f"🏭 #{pid} снова на сборке.")
+            self.ui.send(text or f"🏭 #{pid} снова на сборке.")
+        elif p and p["stage"] == "rendering":
+            self.ui.send(f"⏳ #{pid} уже собирается.")
+        elif p:
+            self.ui.send(f"ℹ️ #{pid}: финал собрать нельзя — " + (
+                "не все фразы записаны (/запись)." if p["stage"] in ("approved", "voiced", "ready") else
+                {"review": "сценарий ещё не одобрен.", "published": "ролик уже опубликован.",
+                 "cancelled": "ролик отменён."}.get(p["stage"], f"этап {p['stage']}.")))
+
+    def build_final(self, pid):
+        """«🏭 Собрать финал» под превью с голосом (после правки готового видео)."""
+        self.rebuild(pid, f"🏭 #{pid}: собираю финал 1080p (обычно 10–25 минут) — пришлю с проверкой.")
 
     # ---------------- ЗАГОТОВКИ И ПУБЛИКАЦИЯ ----------------
     def meta(self, pid):
@@ -1413,7 +1577,8 @@ class Service:
 
     def queue_summary(self):
         def line(p):
-            return f"#{p['id']} {p['script']['title'] if p['script'] else p['topic']}"
+            hold = " — ждёт «🏭 Собрать финал»" if p["stage"] == "voiced" and db.kv_get(f"hold_{p['id']}") else ""
+            return f"#{p['id']} {p['script']['title'] if p['script'] else p['topic']}{hold}"
         groups = [("✍️ Ждут одобрения", ["review"]), ("🎙 Ждут записи", ["approved"]),
                   ("🏭 На сборке", ["voiced", "rendering"]), ("📦 Готовые заготовки", ["ready"])]
         out = []
@@ -1884,13 +2049,16 @@ class Service:
              f"30 дней: {tot(now.timestamp() - 30 * 86400)}"]
         per = [r for r in ok if r["ts"] >= now.timestamp() - days * 86400]
         if per:
-            by = {}
+            by, wait = {}, {}
             for r in per:
                 k = r.get("what") or "другое"
                 c, n = by.get(k, (0.0, 0))
                 by[k] = (c + (r["cost"] or 0), n + 1)
-            t.append(f"\nЗа {days} дн. — на что:")
-            t += [f"• {k} — ${c:.2f} ({n})" for k, (c, n) in sorted(by.items(), key=lambda x: -x[1][0])]
+                if r.get("secs"):
+                    wait.setdefault(k, []).append(r["secs"])
+            t.append(f"\nЗа {days} дн. — на что (в скобках — сколько раз и сколько в среднем ждали ответа):")
+            t += [f"• {k} — ${c:.2f} ({n}" + (f", ≈{sum(wait[k]) / len(wait[k]):.0f} с" if wait.get(k) else "") + ")"
+                  for k, (c, n) in sorted(by.items(), key=lambda x: -x[1][0])]
             mod = {}
             for r in per:
                 k = str(r.get("model") or "?").replace("claude-", "")
@@ -1963,6 +2131,10 @@ class Service:
         import datetime as _dt
         p = db.get(pid)
         if not p or p["stage"] not in ("ready", "published"):
+            if p and p["stage"] == "voiced" and db.kv_get(f"hold_{pid}"):
+                self.ui.send(f"ℹ️ #{pid} поправлен после финала — сначала соберём новый финал.",
+                             kb([("🏭 Собрать финал", f"a|final|{pid}")]))
+                return
             self.ui.send("Публиковать можно готовый финал (после /запись и сборки).")
             return
         day = day or publish.day_ahead(pid) or publish.free_days(1)[0]
@@ -2065,6 +2237,15 @@ class Service:
             if f.startswith("tmp_") and os.path.isfile(p) and os.path.getmtime(p) < edge:
                 os.remove(p)
                 gone += 1
+        vdir = os.path.join(C.DATA, "voices")          # дубли голоса: нужны, пока ролик не опубликован
+        if os.path.isdir(vdir):
+            keep = {voice_file(v["file_id"]) for p in db.list_stage("approved", "voiced", "rendering", "ready")
+                    for v in (p["voices"] or []) if v and v.get("file_id")}
+            for f in os.listdir(vdir):
+                p = os.path.join(vdir, f)
+                if p not in keep and os.path.isfile(p) and os.path.getmtime(p) < time.time() - 45 * 86400:
+                    os.remove(p)
+                    gone += 1
         if n or gone:
             log.info("уборка: ключей %s, папок и файлов %s", n, gone)
         return n, gone

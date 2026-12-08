@@ -625,6 +625,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await run(svc.redo_list, pid)
     elif act == "rebuild":
         await run(svc.rebuild, pid)
+    elif act == "final":                       # «🏭 Собрать финал» под превью с голосом
+        await run(svc.build_final, pid)
     elif act == "resend":                      # финал собран, но в Telegram не ушёл
         await run(svc.resend, pid)
     elif act == "rewrite":                     # сценарий оборвался при перезапуске

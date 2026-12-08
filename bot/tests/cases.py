@@ -450,7 +450,7 @@ async def t3_handlers(t, E):
     for data, exp in [
         (f"a|approve|{p_review}", "одобрен"), (f"a|regen|{E.mk('review')}", "✏️ Переписываю"),
         (f"a|cancel|{E.mk('review')}", "отменён"), (f"a|later|{p_appr}", "⏳ Хорошо"), ("a|noop|0", "⏳ Хорошо"),
-        (f"a|preview|{p_appr}", "👀 Собираю превью"), (f"a|preview|{p_appr}", "уже собирается"),
+        (f"a|preview|{p_appr}", "👀 Собираю превью"), (f"a|preview|{p_appr}", "уже в очереди"),
         (f"a|rec|{p_appr}", "🎙 Записываем"), (f"a|meta|{p_ready}", "📺"),
         (f"a|rebuild|{p_ready2}", "снова на сборке"),
         (f"a|recnext|{p_ready}", "Сначала закончим"),          # финал p_ready2 в очереди — сначала доводим его
@@ -528,7 +528,12 @@ async def t3_handlers(t, E):
     await cmd("облако крупнее", "🎨 Правлю анимацию", reply=db.get(p_prev)["preview_msg_id"])
     p_vid = E.mk("ready", voiced=True, video=True)
     await cmd("покажи часы", "голос прежний", reply=db.get(p_vid)["video_msg_id"])
-    t.need((p_vid, "final") in E.drain_renders(), "правка готового видео: пересборка не поставлена")
+    got = E.drain_renders()
+    t.need((p_vid, "preview", 0) in got and (p_vid, "final") not in got,
+           f"правка готового видео: вместо превью с голосом {got}")
+    await btn(f"a|final|{p_vid}", "собираю финал 1080p")
+    t.need((p_vid, "final") in E.drain_renders(), "«🏭 Собрать финал»: финал не поставлен")
+    await btn(f"a|final|{p_review}", "финал собрать нельзя")
     await cmd("что это?", "Чтобы поправить", reply=999_999)
     # ---- обновление и откат (заглушки вместо git) ----
     E.drain_renders()
@@ -1412,8 +1417,16 @@ def t5_revise(t, E):
     t.need(p["voices"] == before, "правка видео: голос потерян")
     t.need(p["script"]["scenes"][0]["params"].get("emotion") == "laugh", "правка видео: новый сценарий не сохранён")
     t.need([s["voice"] for s in p["script"]["scenes"]] == [s["voice"] for s in s0["scenes"]], "правка видео: текст фраз изменился")
-    t.need((pid, "final") in E.drain_renders(), "правка видео: пересборка не поставлена")
+    got = E.drain_renders()
+    t.need((pid, "preview", 0) in got and (pid, "final") not in got,
+           f"правка видео: вместо быстрого превью с голосом — {got}")
+    t.need(db.kv_get(f"hold_{pid}"), "правка видео: финал не ждёт кнопку")
     t.need(any("голос прежний" in x for x in net.texts(k)), "правка видео: нет сообщения «голос прежний»")
+    job = svc._job(db.get(pid), preview=True)
+    t.need(all(sc.get("audio_file_id") or sc.get("audio_path") for sc in job["scenes"]),
+           "превью озвученного ролика собирается без голоса")
+    svc.build_final(pid)
+    t.need((pid, "final") in E.drain_renders() and not db.kv_get(f"hold_{pid}"), "«🏭 Собрать финал» не сработал")
     # б) агент всё-таки изменил фразу 2 — перезаписать только её, остальной голос сохранён
     pid = E.mk("ready", voiced=True, video=True)
     before = db.get(pid)["voices"]
@@ -1749,8 +1762,12 @@ async def t11_one_by_one(t, E):
     t.need(not asked(sent, b), "вместе с видео бот начал запись второго")
     # 4) правка первого ответом на видео: голос прежний → пересборка; второй не начинается
     sent = await cmd("облако крупнее", "голос прежний", reply=db.get(a)["video_msg_id"])
-    t.need(not asked(sent, b) and db.get(a)["stage"] == "voiced" and len(finals(a)) == 1,
-           "правка готового видео: пересборка не поставлена (или поставлена дважды)")
+    t.need(not asked(sent, b) and db.get(a)["stage"] == "voiced" and not finals(a)
+           and any(it[0] == a and it[1] == "preview" for it in list(svc.renders.queue)),
+           "правка готового видео: нет быстрого превью (или сразу финал)")
+    E.drain_renders()                                             # превью «собралось» — Гала жмёт «🏭 Собрать финал»
+    await btn(f"a|final|{a}", "собираю финал")
+    t.need(len(finals(a)) == 1, "«🏭 Собрать финал»: финал не поставлен (или дважды)")
     await btn(f"a|recnext|{a}", "Сначала закончим")              # старая кнопка, пока первый пересобирается
     await btn(f"a|rebuild|{a}", "снова на сборке")
     t.need(len(finals(a)) == 1, "«🔁 Собрать ещё раз» поставил вторую сборку того же ролика")
@@ -1824,3 +1841,131 @@ async def t11_one_by_one(t, E):
     db.kv_set("session", None)
     t.need(db.get(c)["stage"] == "approved" and not db.get(c)["voices"], "третий ролик тронут раньше времени")
     t.note(f"2 ролика по {n} фраз: сборка, проверка, правка, «👌», «🎙 Следующий», пауза, «🔁» во время сборки, сбой")
+
+
+# ================= 19. правки без потерь и быстрый круг (аудит 08, архив 1) =================
+def t19_audit_fixes(t, E):
+    """Аудит 08: правка готового видео — превью с голосом, финал кнопкой; правки, пришедшие во время правки, не
+    теряются; устаревшее превью не проверяется и не шлётся; правка сценами не теряет кадр/переход; дубль — на сервере."""
+    import bot.service as S
+    svc, db, net, A = E.svc, E.db, E.net, E.agent
+    E.drain_renders()
+    s0 = fake.ANSWERS["script"]
+    # а) дубль скачивается при приёме в data/voices, точная длина; завод берёт файл с сервера
+    net.add_file("voice-t19", os.path.join(fake.MEDIA, "voice.oga"))
+    lvl, secs = svc._take("voice-t19")
+    path = S.voice_file("voice-t19")
+    t.need(os.path.exists(path) and secs and secs > 0, f"дубль не сохранён на сервере или нет длины ({secs})")
+    pid = E.mk("ready", voiced=True, video=True)
+    voices = db.get(pid)["voices"]
+    voices[0] = {"file_id": "voice-t19", "duration": 3, "secs": secs}
+    db.update(pid, voices=voices)
+    job = svc._job(db.get(pid), preview=True)
+    t.need(job["scenes"][0].get("audio_path") == path and not job["scenes"][0].get("audio_file_id"),
+           "превью: голос не с сервера")
+    t.need(job["scenes"][1].get("audio_file_id"), "превью: дубль без файла на сервере не взят из Telegram")
+    # б) две правки, пришедшие во время первой, — одной правкой следом; ничего не теряется
+    pid = E.mk("approved")
+    calls, real = [], A.revise
+    k = len(net.tg)
+
+    def slow(messages, request, script=None, remarks=()):
+        calls.append(request)
+        if len(calls) == 1:                         # пока Claude думает над первой — Гала шлёт ещё две
+            svc.revise(pid, "второе: облако левее", "preview")
+            svc.revise(pid, "третье: солнце ярче", "preview")
+        s = copy.deepcopy(script)
+        s["scenes"][0].setdefault("params", {})["emotion"] = f"v{len(calls)}"
+        return s, list(messages)
+    A.revise = slow
+    try:
+        svc.revise(pid, "первое: Зерек крупнее", "preview")
+    finally:
+        A.revise = real
+    t.need(len(calls) == 2 and "облако левее" in calls[1] and "солнце ярче" in calls[1],
+           f"замечания во время правки: {len(calls)} вызовов, второй — «{calls[1][-120:] if len(calls) > 1 else ''}»")
+    t.need(any("выполню сразу после" in x for x in net.texts(k)), "автору не сказали, что замечание принято в очередь")
+    t.need(db.get(pid)["script"]["scenes"][0]["params"].get("emotion") == "v2" and not svc._revising,
+           "после второй правки сценарий не тот или ролик «завис» в правке")
+    t.need(len([it for it in E.drain_renders() if it[0] == pid and it[1] == "preview"]) == 1,
+           "после двух правок подряд — не одно превью")
+    # в) превью собралось до правки — не проверяется и не шлётся, ставится заново
+    pid = E.mk("approved")
+    made = svc.build_print(db.get(pid))
+    s = copy.deepcopy(db.get(pid)["script"])
+    s["scenes"][1].setdefault("params", {})["emotion"] = "sad"
+    db.update(pid, script=s)                          # правка пришла, пока превью собиралось
+    k, reviewed = len(net.tg), []
+    real_review = svc._review
+    svc._review = lambda *a, **kw: reviewed.append(1)
+    try:
+        svc.after_preview(pid, os.path.join(fake.MEDIA, "clip.mp4"), "", [], 0, made=made)
+    finally:
+        svc._review = real_review
+    sent = net.sent(k)
+    t.need(not reviewed and not any(x.get("method") == "sendVideo" for x in sent),
+           "устаревшее превью проверялось или ушло автору")
+    t.need((pid, "preview", 0) in E.drain_renders(), "устаревшее превью: новое не поставлено")
+    # г) автопилот не правит по замечаниям к старой версии
+    t.need(svc._silent_fix(pid, "Исправь", made=made) is None, "автопилот правил ролик, который уже изменился")
+    # д) правка сценами: не присланные кадр, переход и params остаются; «none» убирает кадр; restructure → полный
+    sc0 = dict(copy.deepcopy(s0["scenes"][0]), media={"id": "12", "move": "zoom-in"}, transition="fade")
+    base = dict(copy.deepcopy(s0), scenes=[sc0] + copy.deepcopy(s0["scenes"][1:]))
+    keep_params = json.dumps(sc0["params"], ensure_ascii=False) if isinstance(sc0["params"], dict) else sc0["params"]
+    net.queue[:] = [fake.answer({"changed": [{"n": 1, "template": sc0["template"], "voice": sc0["voice"],
+                                             "params": keep_params}],
+                                 "missing": [], "look_request": "", "stock": [], "note": "т", "restructure": False})]
+    new = A._patch(base, "подпись крупнее")
+    t.need(new["scenes"][0].get("media", {}).get("id") in ("12", 12) and new["scenes"][0].get("transition") == "fade",
+           f"правка сценами потеряла кадр или переход: {new['scenes'][0].get('media')}, {new['scenes'][0].get('transition')}")
+    net.queue[:] = [fake.answer({"changed": [{"n": 1, "template": sc0["template"], "voice": sc0["voice"],
+                                             "params": keep_params, "media": {"id": "none"}}],
+                                 "missing": [], "look_request": "", "stock": [], "note": "т", "restructure": False})]
+    t.need("media" not in A._patch(base, "убери фото")["scenes"][0], "«media: none» не убрал кадр")
+    net.queue[:] = [fake.answer({"changed": [], "missing": [], "look_request": "", "stock": [], "note": "т",
+                                 "restructure": True})]
+    try:
+        A._patch(base, "добавь сцену про дождь")
+        t.bad("restructure не привёл к полному сценарию")
+    except A.NeedFull:
+        pass
+    # е) правка ТЕКСТА — сценами: нетронутые фразы и их голос остаются
+    pid = E.mk("approved", voiced=True)
+    before = db.get(pid)["voices"]
+    sc1 = copy.deepcopy(s0["scenes"][1])
+    sc1["voice"] += " Өте қызық!"
+    if isinstance(sc1.get("params"), dict):
+        sc1["params"] = json.dumps(sc1["params"], ensure_ascii=False)
+    net.queue[:] = [fake.answer({"changed": [dict(sc1, n=2)], "missing": [], "look_request": "", "stock": [],
+                                 "note": "т", "restructure": False})]
+    n0 = len(net.claude)
+    svc.revise(pid, "во второй фразе добавь восклицание")
+    p = db.get(pid)
+    body = net.claude[n0] if len(net.claude) > n0 else {}
+    t.need("Верни ТОЛЬКО изменённые сцены" in json.dumps(body, ensure_ascii=False), "правка текста не сценами")
+    t.need(p["voices"][1] is None and p["voices"][0] == before[0] and p["voices"][2:] == before[2:],
+           "правка текста: голос нетронутых фраз потерян")
+    E.drain_renders()
+    # ж) «Другой вариант» — полный сценарий, не патч
+    pid = E.mk("review")
+    n0 = len(net.claude)
+    svc.revise(pid, "Напиши совсем другой вариант на ту же тему: другой крючок и объяснения.")
+    body = net.claude[n0] if len(net.claude) > n0 else {}
+    t.need(body and "Верни ТОЛЬКО изменённые сцены" not in json.dumps(body, ensure_ascii=False),
+           "«Другой вариант» пошёл патчем")
+    # з) учёт: длительность запроса к Claude пишется, /расходы показывает
+    rows = db.usage_since(0)
+    t.need(any(r.get("secs") is not None for r in rows), "в учёте нет длительности запросов")
+    k = len(net.tg)
+    svc.costs("7")
+    t.need(any("в среднем ждали" in x for x in net.texts(k)), "/расходы не показывает время ответа")
+    # и) перезапуск: финал, ждущий кнопку, сам не собирается
+    pid = E.mk("voiced", voiced=True)
+    db.kv_set(f"hold_{pid}", True)
+    E.drain_renders()
+    svc._resume_finals()
+    t.need((pid, "final") not in E.drain_renders(), "после перезапуска финал «ждущего кнопку» собирается сам")
+    db.update(pid, stage="cancelled")
+    E.drain_renders()
+    t.note("дубль на сервере, превью с голосом, 3 замечания → 2 правки, устаревшее превью, кадр/переход в патче, "
+           "текст сценами, «Другой вариант» целиком, время Claude, перезапуск")

@@ -61,6 +61,8 @@ def init():
         if "ts" not in {r["name"] for r in c.execute("PRAGMA table_info(kv)")}:   # шаг 7: возраст ключа — для уборки
             c.execute("ALTER TABLE kv ADD COLUMN ts REAL")
             c.execute("UPDATE kv SET ts=?", (time.time(),))
+        if "secs" not in {r["name"] for r in c.execute("PRAGMA table_info(usage)")}:   # аудит 08: сколько ждали Claude
+            c.execute("ALTER TABLE usage ADD COLUMN secs REAL")
 
 
 def _row(r):
@@ -144,7 +146,7 @@ def kv_set(k, v):
 
 # служебные ключи, которые нужны неделями, а не годами: ответы на сообщения, проверки, черновики правок
 TRANSIENT = ("shot_ask_", "media_msg_", "lesson_ask_", "own_topic_", "review_", "auto_log_", "last_remark_", "shots_",
-             "stock_seen_", "focus_", "remarks_", "research:", "research_of_", "lesson_q:", "mbatch_")
+             "stock_seen_", "focus_", "remarks_", "tremarks_", "hold_", "research:", "research_of_", "lesson_q:", "mbatch_")
 
 
 def kv_cleanup(days=90):
@@ -171,15 +173,16 @@ def snapshot(dst):
 
 
 # ---------------- учёт расходов на Claude (/расходы) ----------------
-def usage_add(model, what, pid, inp, out, cache_read, cache_write, cost, stop=""):
-    """Один вызов Claude (stop «сбой: …» — неудачная попытка, без токенов и без денег)."""
-    row = (time.time(), model, what, pid, inp, out, cache_read, cache_write, cost, stop)
-    sql = "INSERT INTO usage(ts,model,what,pid,input,output,cache_read,cache_write,cost,stop) VALUES(?,?,?,?,?,?,?,?,?,?)"
+def usage_add(model, what, pid, inp, out, cache_read, cache_write, cost, stop="", secs=None):
+    """Один вызов Claude (stop «сбой: …» — неудачная попытка, без токенов и без денег); secs — сколько он шёл."""
+    row = (time.time(), model, what, pid, inp, out, cache_read, cache_write, cost, stop, secs)
+    sql = ("INSERT INTO usage(ts,model,what,pid,input,output,cache_read,cache_write,cost,stop,secs) "
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?)")
     try:
         with conn() as c:
             c.execute(sql, row)
     except sqlite3.OperationalError as e:
-        if "no such table" not in str(e):
+        if "no such table" not in str(e) and "no column" not in str(e) and "has no column" not in str(e):
             raise
         init()                      # база без таблицы (вызов до db.init, проба, тест сборки) — создать и записать
         with conn() as c:

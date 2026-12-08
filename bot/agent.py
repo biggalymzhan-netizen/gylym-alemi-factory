@@ -230,7 +230,7 @@ def cost(model, u):
             + u.get("cache_read_input_tokens", 0) * p[2] + (cw - w1h) * p[3] + w1h * p[4]) / 1e6
 
 
-def _record(model, what, usage=None, stop=""):
+def _record(model, what, usage=None, stop="", secs=None):
     """Строка в таблицу usage. Ошибки учёта не мешают работе."""
     try:
         from . import db
@@ -239,7 +239,8 @@ def _record(model, what, usage=None, stop=""):
                      inp=int(u.get("input_tokens") or 0), out=int(u.get("output_tokens") or 0),
                      cache_read=int(u.get("cache_read_input_tokens") or 0),
                      cache_write=int(u.get("cache_creation_input_tokens") or 0),
-                     cost=cost(model, u) if u else 0.0, stop=str(stop or ""))
+                     cost=cost(model, u) if u else 0.0, stop=str(stop or ""),
+                     secs=round(secs, 1) if secs else None)
     except Exception as e:
         log.warning("учёт расходов: %s", e)
 
@@ -250,6 +251,7 @@ def _post(payload, what="другое"):
     last, status = "", None
     for attempt in range(len(WAITS) + 1):
         wait = WAITS[min(attempt, len(WAITS) - 1)]
+        t0 = time.time()
         try:
             r = requests.post(API_URL, timeout=(20, 600), json=payload, headers={
                 "x-api-key": C.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"})
@@ -261,7 +263,7 @@ def _post(payload, what="другое"):
             except ValueError:
                 data = {}
             if r.status_code == 200 and isinstance(data, dict) and isinstance(data.get("content"), list):
-                _record(model, what, data.get("usage"), data.get("stop_reason"))
+                _record(model, what, data.get("usage"), data.get("stop_reason"), time.time() - t0)
                 return data
             err = (data.get("error") or {}) if isinstance(data, dict) else {}
             msg = err.get("message") or r.text[:300]
@@ -741,19 +743,32 @@ def _trim(messages):
     return messages
 
 
+class NeedFull(Exception):
+    """Правку сценами не сделать (нужно добавить, убрать или переставить сцены) — нужен полный сценарий."""
+
+
+def wants_full(request):
+    """«🔄 Другой вариант» и явные просьбы переделать целиком — только полным сценарием."""
+    r = str(request or "").lower()
+    return any(x in r for x in ("совсем другой вариант", "перепиши весь", "перепиши полностью", "напиши заново"))
+
+
 def revise(messages, request, script=None, remarks=()):
-    """Правка. Текст — с историей переписки, полный сценарий. Анимация (VISUAL_PREFIX) при известном script — шаг 6:
-    Claude получает текущий сценарий и прежние замечания (не всю историю) и возвращает только изменённые сцены."""
+    """Правка сценами (шаг 6 + аудит 08, шаг 3): Claude получает текущий сценарий и прежние замечания и возвращает
+    только изменённые сцены — нетронутые фразы не меняются (голос сохраняется). Анимация — Sonnet; текст — модель
+    /модель. Полный сценарий с историей — для «Другого варианта», для добавления/удаления сцен и если патч не вышел."""
     LAST_CHANGED.n = None
     visual = request.startswith(VISUAL_PREFIX[:20])
-    if visual and script and script.get("scenes"):
+    if script and script.get("scenes") and not (not visual and wants_full(request)):
         try:
-            new = _patch(script, request, remarks)
+            new = _patch(script, request, remarks, visual=visual)
             hist = _trim(list(messages) + [{"role": "user", "content": "Правка от автора канала: " + request},
                                            {"role": "assistant", "content": json.dumps(new, ensure_ascii=False)}])
             return new, hist
+        except NeedFull:
+            log.info("правка меняет состав сцен — прошу полный сценарий")
         except (ValueError, json.JSONDecodeError) as e:
-            log.warning("правка анимации сценами не вышла (%s) — прошу полный сценарий", e)
+            log.warning("правка сценами не вышла (%s) — прошу полный сценарий", e)
     messages = _trim(list(messages) + [{"role": "user", "content": "Правка от автора канала: " + request}])
     script = ask_script(messages, "правка анимации" if visual else "правка")
     messages.append({"role": "assistant", "content": json.dumps(script, ensure_ascii=False)})
@@ -767,22 +782,31 @@ def _patch_schema():
     p = SCRIPT_SCHEMA["properties"]
     return {"type": "object", "properties": {
         "changed": {"type": "array", "items": sc}, "missing": p["missing"], "look_request": p["look_request"],
-        "stock": p["stock"], "note": {"type": "string"}},
-        "required": ["changed", "missing", "look_request", "stock", "note"]}
+        "stock": p["stock"], "note": {"type": "string"},
+        "restructure": {"type": "boolean", "description": "true — для правки нужно добавить, убрать или переставить "
+                                                          "сцены (тогда changed пустой)"}},
+        "required": ["changed", "missing", "look_request", "stock", "note", "restructure"]}
 
 
 PATCH_TAIL = ("\n\nВерни ТОЛЬКО изменённые сцены в changed: n — номер сцены (с 1), сцена целиком в том же формате "
-              "(params — строкой с JSON). Остальные сцены не присылай — они останутся как есть. Добавлять и убирать "
-              "сцены нельзя. note — что сделал, коротко по-русски.")
+              "(params — строкой с JSON). Остальные сцены не присылай — они останутся как есть. Если у сцены был "
+              "реальный кадр (media) или переход (transition) и ты их не меняешь — можно не присылать, они сохранятся; "
+              "убрать кадр со сцены — media.id = \"none\". Добавлять, убирать и переставлять сцены нельзя: если без "
+              "этого правку не сделать — restructure: true и пустой changed. note — что сделал, коротко по-русски.")
+PATCH_TEXT = ("\n\nЭто правка ТЕКСТА сценария. Меняй voice (и картинку, если нужно) только в тех сценах, которых "
+              "касается просьба; остальные фразы не трогай ни на слово — к ним уже может быть записан голос.")
 
 
-def _patch(script, request, remarks=()):
+def _patch(script, request, remarks=(), visual=True):
     cur = json.dumps({k: v for k, v in script.items() if k in ("title", "scenes", "music")}, ensure_ascii=False)
-    prev = ("\n\nПрежние замечания по анимации этого ролика (уже учтены, не ломай):\n"
+    prev = (("\n\nПрежние замечания по анимации этого ролика (уже учтены, не ломай):\n" if visual else
+             "\n\nПрежние правки автора по этому сценарию (уже учтены):\n")
             + "\n".join(f"- {r[:300]}" for r in list(remarks)[-6:])) if remarks else ""
-    user = f"Текущий сценарий (JSON):\n{cur}{prev}\n\nПравка от автора канала: {request}{PATCH_TAIL}"
-    obj = call_claude_json([{"role": "user", "content": user}], system=system(), model=ANIM_MODEL,
-                           schema=_patch_schema(), max_tokens=12000, what="правка анимации", cache=True)
+    what = "правка анимации" if visual else "правка"
+    user = (f"Текущий сценарий (JSON):\n{cur}{prev}\n\nПравка от автора канала: {request}"
+            + ("" if visual else PATCH_TEXT) + PATCH_TAIL)
+    obj = call_claude_json([{"role": "user", "content": user}], system=system(), model=model_for(what),
+                           schema=_patch_schema(), max_tokens=12000, what=what, cache=True)
     obj = _unwrap(obj, "changed") if isinstance(obj, dict) and "scenes" not in obj else obj
     if isinstance(obj, dict) and obj.get("scenes") and "changed" not in obj:      # прислал весь сценарий — тоже годится
         new = parse_script(decode_script(obj))
@@ -790,6 +814,8 @@ def _patch(script, request, remarks=()):
         return new
     if not isinstance(obj, dict) or not isinstance(obj.get("changed"), list):
         raise ValueError("в ответе нет changed")
+    if obj.get("restructure") and not obj["changed"]:
+        raise NeedFull()
     new = json.loads(json.dumps(script, ensure_ascii=False))
     nums = []
     for ch in obj["changed"]:
@@ -801,9 +827,15 @@ def _patch(script, request, remarks=()):
             raise ValueError(f"сцены {n} нет")
         old = new["scenes"][n - 1]
         sc = {k: ch[k] for k in ("template", "voice", "params", "transition", "media") if ch.get(k) not in (None, "")}
-        sc.setdefault("voice", old.get("voice", ""))
-        sc.setdefault("template", old.get("template"))
+        # не присланное — из прежней сцены (раньше терялись кадр и переход: аудит 08, п. 3.3)
+        for k in ("voice", "template", "params", "transition", "media"):
+            if k not in sc and old.get(k) not in (None, ""):
+                sc[k] = old[k]
+        sc.setdefault("voice", "")
         sc.setdefault("params", "{}")
+        m = sc.get("media")
+        if isinstance(m, dict) and str(m.get("id", "")).strip().lower() in ("none", "нет", "-", "0", ""):
+            sc.pop("media")                    # агент убрал кадр со сцены
         new["scenes"][n - 1] = sc
         nums.append(n)
     if not nums and obj["changed"]:
