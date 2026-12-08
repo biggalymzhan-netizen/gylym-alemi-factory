@@ -1959,6 +1959,15 @@ def t19_audit_fixes(t, E):
     k = len(net.tg)
     svc.costs("7")
     t.need(any("в среднем ждали" in x for x in net.texts(k)), "/расходы не показывает время ответа")
+    pids = [r["pid"] for r in rows if r.get("pid")]
+    if pids:
+        k = len(net.tg)
+        svc.costs(f"#{pids[-1]}")
+        txt = "\n".join(net.texts(k))
+        t.need(f"💰 #{pids[-1]}" in txt and "На что" in txt, f"/расходы #N: {txt[:200]}")
+    k = len(net.tg)
+    svc.costs("#99999")
+    t.need(any("не записано" in x for x in net.texts(k)), "/расходы #N для ролика без расходов")
     # и) перезапуск: финал, ждущий кнопку, сам не собирается
     pid = E.mk("voiced", voiced=True)
     db.kv_set(f"hold_{pid}", True)

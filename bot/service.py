@@ -2091,9 +2091,12 @@ class Service:
 
     # ---------------- РАСХОДЫ (/расходы) ----------------
     def costs(self, arg=""):
-        """/расходы [дней] — сколько ушло на Claude по счётчику бота (цены — agent.PRICES)."""
+        """/расходы [дней] — сколько ушло на Claude по счётчику бота (цены — agent.PRICES); /расходы #12 — один ролик."""
         import datetime
         import zoneinfo
+        one = re.search(r"(?:#|№|ролик\s*)\s*(\d+)", arg or "", re.I)
+        if one:
+            return self.video_costs(int(one.group(1)))
         m = re.search(r"\d+", arg or "")
         days = max(1, min(int(m.group()) if m else 30, 365))
         try:
@@ -2149,7 +2152,49 @@ class Service:
             f7 = [r for r in fails if r["ts"] >= now.timestamp() - days * 86400]
             if f7 or cut:
                 t.append(f"Сбои: неудачных попыток {len(f7)} (бот повторил сам), оборванных ответов {cut}")
-        t.append("\n/расходы 7 — за неделю. Точный счёт — console.anthropic.com → Usage; там же лимит в месяц.")
+        t.append("\n/расходы 7 — за неделю; /расходы #12 — один ролик. Точный счёт — console.anthropic.com → Usage; "
+                 "там же лимит в месяц.")
+        self.ui.send("\n".join(t))
+
+    def video_costs(self, pid):
+        """/расходы #12 — сколько ушло на Claude по одному ролику и на что."""
+        p = db.get(pid)
+        rows = [r for r in db.usage_since(0) if r.get("pid") == pid]
+        title = (p["script"] or {}).get("title") if p and p.get("script") else (p or {}).get("topic", "")
+        if not rows:
+            self.ui.send(f"💰 #{pid}" + (f" «{title}»" if title else "") + ": по этому ролику расходов не записано"
+                         + ("" if p else " (ролика с таким номером нет)") + ".")
+            return
+        ok = [r for r in rows if not str(r.get("stop") or "").startswith("сбой")]
+        fails = len(rows) - len(ok)
+        total = sum(r["cost"] or 0 for r in ok)
+        by, wait = {}, {}
+        for r in ok:
+            k = r.get("what") or "другое"
+            c, n = by.get(k, (0.0, 0))
+            by[k] = (c + (r["cost"] or 0), n + 1)
+            if r.get("secs"):
+                wait.setdefault(k, []).append(r["secs"])
+        mod = {}
+        for r in ok:
+            k = str(r.get("model") or "?").replace("claude-", "")
+            mod[k] = mod.get(k, 0.0) + (r["cost"] or 0)
+        n = lambda k: f"{sum(r[k] or 0 for r in ok):,}".replace(",", " ")
+        t = [f"💰 #{pid}" + (f" «{title}»" if title else "") + f": ${total:.2f} · запросов {len(ok)}",
+             "На что (сколько раз, сколько в среднем ждали ответа):"]
+        t += [f"• {k} — ${c:.3f} ({n_}" + (f", ≈{sum(wait[k]) / len(wait[k]):.0f} с" if wait.get(k) else "") + ")"
+              for k, (c, n_) in sorted(by.items(), key=lambda x: -x[1][0])]
+        t.append("Модели: " + ", ".join(f"{k} ${v:.2f}" for k, v in sorted(mod.items(), key=lambda x: -x[1])))
+        t.append(f"Токены: вход {n('input')}, выход (с размышлениями) {n('output')}, из кэша {n('cache_read')}")
+        if fails:
+            t.append(f"Неудачных попыток: {fails} (бот повторил сам, денег не стоят)")
+        all_vid = {}
+        for r in db.usage_since(0):
+            if r.get("pid") and not str(r.get("stop") or "").startswith("сбой"):
+                all_vid[r["pid"]] = all_vid.get(r["pid"], 0.0) + (r["cost"] or 0)
+        if len(all_vid) > 1:
+            t.append(f"Для сравнения: в среднем на ролик ${sum(all_vid.values()) / len(all_vid):.2f} "
+                     f"(роликов {len(all_vid)}).")
         self.ui.send("\n".join(t))
 
     # ---------------- МУЗЫКА (/музыка) ----------------
