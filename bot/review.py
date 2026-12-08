@@ -32,7 +32,11 @@ def duration(video):
 
 
 def scene_starts(job):
-    """Секунда начала каждой сцены (по длительностям из задания + ~0.35 с на переход)."""
+    """Секунда начала каждой сцены: настоящая — из timing.json завода (job["_starts"]); если её нет —
+    по длительностям из задания + ~0.35 с на переход (с дрейфом до 1–3 с к концу ролика)."""
+    real = (job or {}).get("_starts")
+    if isinstance(real, list) and len(real) == len(job.get("scenes", [])) and real:
+        return [float(x) for x in real]
     t, out = 0.0, []
     for sc in job.get("scenes", []):
         out.append(t)
@@ -185,12 +189,15 @@ def _review_system():
 Максимум 3 важных замечания."""
 
 
-def ai_review(video, script, tech, focus=None):
+def ai_review(video, script, tech, focus=None, starts=None):
     with tempfile.TemporaryDirectory() as tmp:
         img = sheet_for_ai(video, tmp)
         b64 = base64.b64encode(open(img, "rb").read()).decode()
-    scenes = "\n".join(f"{i + 1}. [{sc['template']}] {json.dumps(sc.get('params', {}), ensure_ascii=False)} — «{sc['voice']}»"
-                       for i, sc in enumerate(script["scenes"]))
+    n = len(script["scenes"])
+    span = (lambda i: f" ({starts[i]:.0f}–{starts[i + 1] if i + 1 < n else duration(video):.0f} с)"
+            if starts and len(starts) == n else "")
+    scenes = "\n".join(f"{i + 1}.{span(i)} [{sc['template']}] {json.dumps(sc.get('params', {}), ensure_ascii=False)} "
+                       f"— «{sc['voice']}»" for i, sc in enumerate(script["scenes"]))
     tech_txt = "\n".join(f"- сцена {s}: {t}" if s else f"- {t}" for s, t in tech) or "нет"
     content = [
         {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}},
@@ -274,7 +281,8 @@ def review(video, script, job=None, use_ai=True, warnings=None, focus=None):
     res = {"verdict": "ok", "summary": "", "issues": []}
     if use_ai:
         try:
-            res = ai_review(video, script, tech, focus)
+            real = (job or {}).get("_starts")
+            res = ai_review(video, script, tech, focus, starts=real if isinstance(real, list) else None)
         except Exception as e:
             logging.getLogger("review").warning("ai_review: %s", e)
             res = {"verdict": "fix" if tech else "ok", "summary": "", "issues": [], "ai_failed": str(e)[:150]}
@@ -283,7 +291,7 @@ def review(video, script, job=None, use_ai=True, warnings=None, focus=None):
     have = {(i.get("scene"), i.get("problem")) for i in res.get("issues", [])}
     for s, t in tech:
         if (s, t) not in have:
-            lvl = "мелочь" if t.startswith("длина") else "важно"
+            lvl = "мелочь" if t.startswith("длина") or short_still(t) else "важно"
             res.setdefault("issues", []).append({"scene": s, "problem": t, "fix": "", "level": lvl})
     for i in res.get("issues", []):           # ИИ тоже мог отметить длину важной
         if str(i.get("problem", "")).startswith("длина"):
@@ -295,6 +303,26 @@ def review(video, script, job=None, use_ai=True, warnings=None, focus=None):
 
 def important(res):
     return [i for i in res.get("issues", []) if i.get("level", "важно") == "важно"]
+
+
+TECH = ("картинка почти не двигается", "почти белый экран", "пустой кадр", "завод не понял")
+
+
+def is_tech(issue):
+    """Техническое замечание (замер без ИИ) — у него нет готовой правки, но агент может его исправить."""
+    return str(issue.get("problem", "")).startswith(TECH)
+
+
+def short_still(text):
+    """«Почти не двигается» короче 6 с — мелочь (аудит 08, шаг 5: 4–5 с статики гоняли автопилот впустую)."""
+    m = re.search(r"почти не двигается .*\((\d+) с\)", str(text))
+    return bool(m) and int(m.group(1)) < 6
+
+
+def fixable(res):
+    """Есть ли что исправлять автопилоту: важное с готовой правкой или технический замер.
+    Важное без правки («нельзя сделать даже конструктором») — решает автор, автопилот не гоняем."""
+    return any(i.get("fix") or is_tech(i) for i in important(res or {}))
 
 
 def format_review(pid, res, kind, round_no=1):

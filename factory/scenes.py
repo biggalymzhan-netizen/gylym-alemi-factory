@@ -778,7 +778,9 @@ class Short(Scene):
         MEDIA.LIB.update({str(k): v for k, v in (job.get("media_files") or {}).items()})
         bg, stars = gradient_bg(), starfield()
         self.add(bg, stars)
+        starts = []                                  # реальная секунда начала каждой сцены — для контролёра
         for i, sc in enumerate(job["scenes"]):
+            starts.append(round(float(self.renderer.time), 2))
             dur = float(sc.get("dur", 3))
             if sc.get("audio") and os.path.exists(sc["audio"]):
                 self.add_sound(sc["audio"])
@@ -850,6 +852,11 @@ class Short(Scene):
         try:
             out = os.path.join(os.environ.get("BUILD_DIR", "build"), "warnings.json")
             json.dump(WARNINGS, open(out, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+        try:
+            out = os.path.join(os.environ.get("BUILD_DIR", "build"), "timing.json")
+            json.dump({"starts": starts, "end": round(float(self.renderer.time), 2)}, open(out, "w", encoding="utf-8"))
         except Exception:
             pass
 

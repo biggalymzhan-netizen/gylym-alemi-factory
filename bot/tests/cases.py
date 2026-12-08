@@ -1903,7 +1903,7 @@ def t19_audit_fixes(t, E):
     finally:
         svc._review = real_review
     sent = net.sent(k)
-    t.need(not reviewed and not any(x.get("method") == "sendVideo" for x in sent),
+    t.need(not reviewed and not any(x.get("m") == "sendVideo" for x in sent),
            "устаревшее превью проверялось или ушло автору")
     t.need((pid, "preview", 0) in E.drain_renders(), "устаревшее превью: новое не поставлено")
     # г) автопилот не правит по замечаниям к старой версии
@@ -1969,3 +1969,81 @@ def t19_audit_fixes(t, E):
     E.drain_renders()
     t.note("дубль на сервере, превью с голосом, 3 замечания → 2 правки, устаревшее превью, кадр/переход в патче, "
            "текст сценами, «Другой вариант» целиком, время Claude, перезапуск")
+
+
+# ================= 20. автопилот по делу, проверка своим потоком, границы сцен (аудит 08, архив 2) =================
+def t20_autopilot(t, E):
+    import bot.service as S
+    svc, db, net, R = E.svc, E.db, E.net, E.review
+    E.drain_renders()
+    # а) границы сцен: настоящие из timing.json важнее оценки
+    job = {"scenes": [{"dur": 3}, {"dur": 3}, {"dur": 3}], "_starts": [0, 4.2, 8.9]}
+    t.need(R.scene_starts(job) == [0, 4.2, 8.9] and R.scene_at(R.scene_starts(job), 8.5) == 2,
+           "контролёр не берёт настоящие границы сцен")
+    t.need(R.scene_starts({"scenes": [{"dur": 3}, {"dur": 3}]}) == [0, 3.35], "без timing.json — прежняя оценка")
+    # б) короткая статика — мелочь; важное без правки — не для автопилота
+    t.need(R.short_still("картинка почти не двигается 3–8 с (5 с)") and
+           not R.short_still("картинка почти не двигается 3–10 с (7 с)"), "порог статики не 6 с")
+    t.need(not R.fixable({"issues": [{"scene": 2, "level": "важно", "problem": "нужен новый рисунок", "fix": ""}]})
+           and R.fixable({"issues": [{"scene": 2, "level": "важно", "problem": "картинка почти не двигается 0–9 с (9 с)",
+                                     "fix": ""}]}), "fixable: не то условие")
+
+    def preview_once(pid, rnd, res, made=None):
+        """after_preview с заданным разбором контролёра; → (правил ли автопилот, ушло ли превью автору)."""
+        fixed, real_r, real_f = [], svc._review, svc._silent_fix
+        svc._review = lambda *a, **k: copy.deepcopy(res)
+        svc._silent_fix = lambda p, req, made=None: fixed.append(req) or True
+        k = len(net.tg)
+        try:
+            svc.after_preview(pid, os.path.join(fake.MEDIA, "clip.mp4"), "", [], rnd, made=made)
+        finally:
+            svc._review, svc._silent_fix = real_r, real_f
+        return bool(fixed), any(x.get("m") == "sendVideo" for x in net.sent(k))
+
+    bad = {"verdict": "fix", "summary": "", "issues": [{"scene": 2, "level": "важно", "problem": "мелко",
+                                                         "fix": "сцена 2: крупнее"}]}
+    db.kv_set("autopilot", 2)
+    pid = E.mk("approved")
+    t.need(preview_once(pid, 0, bad) == (True, False), "автопилот не взялся за важное с правкой")
+    t.need(preview_once(pid, 1, bad) == (False, True), "второй круг по тем же сценам — автопилот крутится впустую")
+    E.drain_renders()
+    # в) после правки автора — не больше 1 круга
+    pid = E.mk("approved")
+    svc._user_edit.add(pid)
+    t.need(preview_once(pid, 0, bad)[0], "после правки автора автопилот не сделал 1 круг")
+    other = copy.deepcopy(bad)
+    other["issues"][0]["scene"] = 3
+    t.need(preview_once(pid, 1, other) == (False, True) and pid not in svc._user_edit,
+           "после правки автора автопилот сделал больше 1 круга")
+    E.drain_renders()
+    # г) проверка превью — своим потоком: сборка не ждёт Claude, превью доходит до автора
+    pid = E.mk("approved")
+    real_run, real_review, real_w = S.subprocess.run, svc._review, svc._rworker
+    seen = []
+
+    def run(args, cwd=None, env=None, **kw):
+        shutil.copy(os.path.join(fake.MEDIA, "clip.mp4"), env["VIDEO_OUT"])
+        return subprocess.CompletedProcess(args, 0, "", "")
+    S.subprocess.run = run
+    svc._review = lambda *a, **k: seen.append(threading.current_thread().name) or {"verdict": "ok", "summary": "",
+                                                                                    "issues": []}
+    th = threading.Thread(target=svc._review_worker, daemon=True, name="review-test")
+    th.start()
+    svc._rworker = th
+    k = len(net.tg)
+    try:
+        svc.render(pid, "preview")
+        t.need(svc.busy_text() in ("контролёр проверяет превью", ""), f"busy: {svc.busy_text()}")
+        svc.reviews.join()
+    finally:
+        S.subprocess.run, svc._review = real_run, real_review
+        svc._rworker = real_w
+    t.need(seen == ["review-test"], f"контролёр шёл не своим потоком: {seen}")
+    t.need(any(x.get("m") == "sendVideo" for x in net.sent(k)), "превью после проверки своим потоком не пришло")
+    t.need(not os.path.exists(os.path.join(E.C.DATA, "build", f"{pid}-preview")), "папка сборки не убрана")
+    # д) превью 15 кадров/с, финал 30
+    from factory import render as FR
+    t.need(FR.FRAME_RATE.get("draft") == 15 and FR.FRAME_RATE.get("final", 30) == 30, "кадры/с превью не 15")
+    E.drain_renders()
+    t.note("границы сцен из timing.json, статика < 6 с — мелочь, автопилот не крутит те же сцены, "
+           "после правки — 1 круг, контролёр своим потоком, превью 15 к/с")

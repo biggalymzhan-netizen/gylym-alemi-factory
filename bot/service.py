@@ -98,11 +98,15 @@ class Service:
         self.lock = threading.RLock()
         self._rev_mutex = threading.Lock()   # правки: одна за раз на ролик, пришедшие во время правки — следом одной
         self._revising, self._rev_pending, self._plocks = set(), {}, {}
+        self._user_edit = set()              # превью после правки автора: автопилот — не больше 1 круга
+        self.reviews = queue.Queue()         # проверка превью — своим потоком: сборка следующего не ждёт Claude
+        self._rworker = threading.Thread(target=self._review_worker, daemon=True)
         self.media_q = queue.Queue()
         self.media_batch = []
         db.init()
         media.init()
         threading.Thread(target=self._render_worker, daemon=True).start()
+        self._rworker.start()
         threading.Thread(target=self._media_worker, daemon=True).start()
         self._resume_finals()
         # запись после перезапуска сама не продолжается: просьба фразы осталась выше «🟢 Бот запущен».
@@ -161,6 +165,8 @@ class Service:
         """Что сейчас нельзя прерывать перезапуском ('' — ничего)."""
         if self.renders.unfinished_tasks > 0:
             return "собирается видео"
+        if self.reviews.unfinished_tasks > 0:
+            return "контролёр проверяет превью"
         if self.tasks:
             return next(iter(self.tasks))
         if self.media_q.unfinished_tasks > 0 or self.media_batch:
@@ -391,6 +397,8 @@ class Service:
             held = True
         if visual:
             db.kv_set(f"last_remark_{pid}", request)
+            if not auto:
+                self._user_edit.add(pid)
             if not auto and not request.startswith("Исправь по замечаниям контролёра"):
                 self.ui.send("📌 Если это пожелание для ВСЕХ роликов — запомню как правило, и повторять его не придётся.",
                              kb([("📌 Сделать правилом", f"a|rule|{pid}")]))
@@ -1103,6 +1111,20 @@ class Service:
                 self.active = None
                 self.renders.task_done()
 
+    def _review_worker(self):
+        """Проверка готовых превью (Claude 30–90 с) — пока она идёт, сборка следующего видео не ждёт."""
+        while True:
+            pid, out, job_done, warnings, rnd, made, work = self.reviews.get()
+            try:
+                self.after_preview(pid, out, job_done, warnings, rnd, made=made)
+            except Exception:
+                log.error("проверка превью #%s упала:\n%s", pid, traceback.format_exc())
+                self.ui.send(f"⚠️ #{pid}: проверка превью не удалась — подробно /лог.",
+                             kb([("🔁 Превью ещё раз", f"a|preview|{pid}")]))
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+                self.reviews.task_done()
+
     def autopilot_rounds(self):
         return int(db.kv_get("autopilot", 2) or 0)
 
@@ -1184,8 +1206,11 @@ class Service:
         warnings = self._factory_warnings(os.path.join(work, "b", "warnings.json"))
         job_done = os.path.join(work, "b", "job.json")
         if ok and preview:
-            self.after_preview(pid, out, job_done, warnings, auto_round, made=made)
-            shutil.rmtree(work, ignore_errors=True)
+            if self._rworker.is_alive():      # контролёр и автопилот — своим потоком (аудит 08, шаг 5г)
+                self.reviews.put((pid, out, job_done, warnings, auto_round, made, work))
+            else:
+                self.after_preview(pid, out, job_done, warnings, auto_round, made=made)
+                shutil.rmtree(work, ignore_errors=True)
         elif ok:
             now = (db.get(pid) or {}).get("stage")
             if now in ("approved", "voiced", "cancelled"):
@@ -1317,11 +1342,20 @@ class Service:
                 self._requeue_preview(pid)
             return
         rounds = self.autopilot_rounds()
+        if pid in self._user_edit:            # после правки автора — не больше 1 круга (аудит 08, шаг 5а)
+            rounds = min(rounds, 1)
         res = self._review(pid, video, job_path, warnings, focus=db.kv_get(f"focus_{pid}") if rnd else None)
         if res is not None and not review.important(res) and not res.get("ai_failed") and db.kv_get("review_ai", True):
             db.kv_set(f"review_ok_{pid}", self.vis_hash(db.get(pid)["script"]))   # финал с той же картинкой — без ИИ
-        fixable = res is not None and any(i.get("fix") or i.get("problem") for i in review.important(res))
+        fixable = res is not None and review.fixable(res)
+        now = sorted({i["scene"] for i in review.important(res or {}) if i.get("scene")})
+        if rnd == 0:
+            db.kv_set(f"auto_scenes_{pid}", [])
+        elif fixable and now and set(now) <= set(db.kv_get(f"auto_scenes_{pid}") or []):
+            fixable = False                   # круг не помог тем же сценам — дальше решает автор (шаг 5б)
+            log.info("автопилот #%s: сцены %s не исправились — отдаю автору", pid, now)
         if fixable and rnd < rounds and p and p["stage"] in ("review", "approved"):
+            db.kv_set(f"auto_scenes_{pid}", now)
             log_ = db.kv_get(f"auto_log_{pid}", []) or []
             log_ += [f"круг {rnd + 1}, " + (f"сцена {i['scene']}: " if i.get("scene") else "")
                      + str(i.get("problem") or "") for i in review.short_list(res)][:4]
@@ -1337,6 +1371,7 @@ class Service:
                 self.preview(pid, auto_round=rnd + 1, quiet=True)
                 return
         # отправляем превью автору
+        self._user_edit.discard(pid)
         p = db.get(pid)
         full = p["stage"] in ("voiced", "ready") and self._missing(p) is None
         nxt = ([{"text": "✅ Одобрить", "callback_data": f"a|approve|{pid}"}] if p["stage"] == "review" else
@@ -1413,6 +1448,8 @@ class Service:
         """Превью — ещё раз в очередь (из потока сборки: обычный preview() считает его «уже собирается»)."""
         if (pid, "preview") in self.queued:
             return
+        if self._rworker.is_alive() and self.active == (pid, "preview"):
+            return                            # проверка идёт своим потоком, а новое превью уже собирается
         db.kv_set(f"auto_log_{pid}", [])
         self.queued.add((pid, "preview"))
         self.renders.put((pid, "preview", 0))
@@ -1420,7 +1457,13 @@ class Service:
     def _review(self, pid, video, job_path, warnings=None, final=False, focus=None):
         p = db.get(pid)
         try:
-            job = json.load(open(job_path, encoding="utf-8")) if os.path.exists(job_path) else None
+            job = json.load(open(job_path, encoding="utf-8")) if job_path and os.path.exists(job_path) else None
+            tpath = os.path.join(os.path.dirname(job_path or ""), "timing.json")
+            if job is not None and os.path.exists(tpath):     # настоящие границы сцен от завода (аудит 08, шаг 4)
+                try:
+                    job["_starts"] = json.load(open(tpath, encoding="utf-8")).get("starts")
+                except Exception as e:
+                    log.warning("timing.json: %s", e)
             use_ai = db.kv_get("review_ai", True)
             same = final and use_ai and db.kv_get(f"review_ok_{pid}") == self.vis_hash(p["script"])
             with agent.purpose(pid=pid):

@@ -90,6 +90,15 @@ def t6_render(t, S):
     expect = total + trans + 0.8
     t.need(total - 0.3 <= dur <= expect + max(2.5, 0.05 * expect),
            f"длина {dur:.1f} с, а должна быть ≈{expect:.1f} с (сцены {total:.1f} + переходы {trans:.1f})")
+    try:                                    # настоящие границы сцен для контролёра (аудит 08, шаг 4)
+        timing = json.load(open(os.path.join(build, "timing.json"), encoding="utf-8"))
+        st = timing.get("starts") or []
+        t.need(len(st) == len(scenes) and st[0] == 0 and all(b > a for a, b in zip(st, st[1:]))
+               and timing.get("end", 0) <= dur + 0.5,
+               f"timing.json не сходится: {st[:4]}…, конец {timing.get('end')}, видео {dur:.1f}")
+        done["_starts"] = st
+    except (OSError, ValueError):
+        t.bad("завод не записал timing.json (границы сцен)")
     voiced = [i + 1 for i, sc in enumerate(scenes) if sc.get("audio")]
     t.need(len(voiced) == sum(1 for sc in job["scenes"] if sc.get("audio_path")), "голос не подготовлен")
     if t.need(a is not None, "в ролике нет звука"):

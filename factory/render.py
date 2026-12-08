@@ -181,7 +181,9 @@ def prepare(job):
 
 # ---------- Рендер ----------
 SIZES = {"draft": (540, 960), "final": (1080, 1920), "test": (270, 480)}    # test — мини-сборка автотестов
-FRAME_RATE = {"test": 15}                                                    # остальные — 30 кадров/с
+# превью — 15 кадров/с (аудит 08, шаг 6: собирается ≈ вдвое быстрее; тайминг тот же), финал — 30.
+# PREVIEW_FPS=30 в .env — вернуть превью 30 кадров/с.
+FRAME_RATE = {"test": 15, "draft": int(os.environ.get("PREVIEW_FPS", "15") or 15)}
 
 
 def render(job_path, quality):

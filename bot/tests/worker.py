@@ -76,7 +76,7 @@ def main(group):
     except Exception:
         tb = traceback.format_exc()
         print(tb, file=sys.stderr)
-        fail_all((2,) if group == "real" else (3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19),
+        fail_all((2,) if group == "real" else (3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20),
                  "бот не запускается на заглушках: " + tb.strip().splitlines()[-1][:300])
         return 1
     if group == "real":
@@ -86,7 +86,7 @@ def main(group):
                   (9, cases.t9_publish), (10, cases.t10_secrets), (11, cases.t11_one_by_one),
                   (12, cases.t12_program), (13, cases.t13_stock), (14, cases.t14_resilience),
                   (15, cases.t15_research), (16, cases.t16_economy), (17, cases.t17_backups),
-                  (18, cases.t18_compilation), (19, cases.t19_audit_fixes)):
+                  (18, cases.t18_compilation), (19, cases.t19_audit_fixes), (20, cases.t20_autopilot)):
         k = len(env.catch.records)
         run(n, fn, env)
         env.catch.records[k:] = []          # предупреждения одного теста не мешают следующему
