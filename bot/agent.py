@@ -628,8 +628,21 @@ def author_rules():
             + "\n".join(f"- {r}" for r in rules))
 
 
+def fixed_outro():
+    """Постоянная концовка (/концовка): последняя фраза всех роликов, голос уже записан."""
+    try:
+        from . import db
+        o = db.kv_get("outro") or {}
+    except Exception:
+        o = {}
+    if not o.get("text"):
+        return ""
+    return ("\n\nПОСТОЯННАЯ КОНЦОВКА: последняя сцена — шаблон outro, voice ровно «" + o["text"] + "» (голос автора "
+            "уже записан — не меняй ни слова). Предпоследняя фраза должна подводить к ней.")
+
+
 def system():
-    return SYSTEM + author_rules()
+    return SYSTEM + author_rules() + fixed_outro()
 
 
 def good_examples(n=4):

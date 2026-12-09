@@ -217,6 +217,7 @@ class Service:
             self.ui.send(f"⚠️ #{pid}: агент не справился: {e}\nПодробно: /лог")
             return None
         self._stock(pid, script, msgs)
+        self._fix_outro(script)
         mid = self.ui.send(agent.format_script(script, pid, ideas.research_text(res)), review_buttons(pid))
         db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid)
         sheets.set_status(row, "Сценарий")
@@ -367,6 +368,7 @@ class Service:
             self.ui.send(f"⚠️ #{pid}: {e}\nПодробно: /лог")
             return
         self._stock(pid, script, msgs)
+        self._fix_outro(script)
         self._note_missing(script)
         lr = script.pop("look_request", None)
         if lr:
@@ -710,6 +712,7 @@ class Service:
         if not p or p["stage"] not in ("review", "approved"):
             return
         db.update(pid, stage="approved")
+        self._prefill_outro(db.get(pid))
         sheets.set_status(p["row"], "Озвучка")
         self._remember_good(p)
         if self.session():
@@ -789,6 +792,80 @@ class Service:
     def session(self):
         """Текущая запись: {"queue": [ролик], "pid": ролик, "idx": какую фразу ждём} или None."""
         return db.kv_get("session")
+
+    # ---------- Постоянная концовка: записать один раз, подставлять во все ролики ----------
+    def _fix_outro(self, script):
+        """Последняя сцена-концовка — ровно текст сохранённой концовки (её голос уже записан)."""
+        o = db.kv_get("outro") or {}
+        sc = (script or {}).get("scenes") or []
+        if o.get("text") and sc and sc[-1].get("template") == "outro":
+            sc[-1]["voice"] = o["text"]
+        return script
+
+    def _prefill_outro(self, p):
+        """Голос сохранённой концовки — в последнюю фразу ролика, если её текст совпадает и она ещё не записана."""
+        o = db.kv_get("outro") or {}
+        if not p or not o.get("file_id") or not p.get("script"):
+            return p
+        sc = p["script"]["scenes"]
+        voices = list(p["voices"] or [])
+        while len(voices) < len(sc):
+            voices.append(None)
+        i = len(sc) - 1
+        if i >= 0 and not voices[i] and voice_key(sc[i].get("voice")) == voice_key(o["text"]):
+            voices[i] = {k: o[k] for k in ("file_id", "duration", "secs") if o.get(k)}
+            db.update(p["id"], voices=voices)
+            return db.get(p["id"])
+        return p
+
+    def outro(self, arg=""):
+        """/концовка — постоянная последняя фраза: показать; /концовка #20 — взять из ролика; /концовка выкл."""
+        a = (arg or "").strip().lower()
+        m = re.search(r"(\d+)", a)
+        if a in ("выкл", "off", "нет", "удалить", "сброс"):
+            db.kv_set("outro", None)
+            self.ui.send("🗑 Постоянная концовка выключена: сценарист снова пишет последнюю фразу сам, её записываешь "
+                         "каждый раз.")
+            return
+        if m:
+            return self.set_outro(int(m.group(1)))
+        o = db.kv_get("outro") or {}
+        if o.get("text"):
+            self.ui.send(f"📌 Постоянная концовка: «{o['text']}» ({o.get('secs') or o.get('duration')} с, из #{o.get('pid')}).\n"
+                         "Сценарист ставит её последней фразой, голос подставляется сам — записывать не нужно.\n"
+                         "Сменить: запиши новую концовку в любом ролике и нажми «📌 Это постоянная концовка» "
+                         "(или /концовка #номер). Выключить: /концовка выкл")
+        else:
+            self.ui.send("📌 Постоянной концовки пока нет. Возьми её из уже записанного ролика: /концовка #20 — "
+                         "или после записи последней фразы нажми «📌 Это постоянная концовка».")
+
+    def set_outro(self, pid):
+        """Последняя фраза ролика pid и её голос — постоянная концовка всех новых роликов."""
+        p = db.get(pid)
+        sc = (p or {}).get("script", {}) or {}
+        sc = sc.get("scenes") or []
+        v = (p or {}).get("voices") or []
+        if not sc or len(v) < len(sc) or not v[len(sc) - 1]:
+            self.ui.send(f"ℹ️ У #{pid} последняя фраза ещё не записана — концовку взять неоткуда.")
+            return
+        last, take = sc[-1], v[len(sc) - 1]
+        if last.get("template") != "outro":
+            self.ui.send(f"ℹ️ Последняя сцена #{pid} — не концовка (шаблон «{last.get('template')}»).")
+            return
+        db.kv_set("outro", {"text": last["voice"], "pid": pid,
+                            **{k: take[k] for k in ("file_id", "duration", "secs") if take.get(k)}})
+        n = 0
+        for x in db.list_stage("review", "approved"):     # уже написанные сценарии — тоже с этой концовкой
+            if x["script"] and x["script"]["scenes"] and x["script"]["scenes"][-1].get("template") == "outro":
+                s2 = self._fix_outro(x["script"])
+                db.update(x["id"], script=s2)
+                if x["stage"] == "approved":
+                    self._prefill_outro(db.get(x["id"]))
+                n += 1
+        self.ui.send(f"📌 Постоянная концовка: «{last['voice']}».\nТеперь сценарист ставит её последней фразой во всех "
+                     "роликах, а твой голос подставляется сам — записывать её больше не нужно."
+                     + (f" Уже применена к сценариям, ждущим записи или одобрения: {n}." if n else "")
+                     + "\n/концовка — посмотреть, /концовка выкл — выключить.")
 
     def _missing(self, p):
         v = p["voices"] or []
@@ -877,6 +954,7 @@ class Service:
         if not p or p["stage"] != "approved":
             db.kv_set("session", None)
             return
+        p = self._prefill_outro(p)
         i = self._missing(p)
         if i is None:                        # всё уже записано — сразу на сборку
             self._voiced(p)
@@ -940,7 +1018,13 @@ class Service:
             notes.append(lvl)
         note = f" ({'; '.join(notes)})" if notes else ""
         db.update(pid, voices=voices)
-        self.ui.send(f"✅ #{pid} фраза {idx + 1} принята{note}", kb([(f"🔁 Перезаписать", f"a|redo|{pid}|{idx}")]))
+        row = [(f"🔁 Перезаписать", f"a|redo|{pid}|{idx}")]
+        sc = p["script"]["scenes"]
+        saved = db.kv_get("outro") or {}
+        if idx == len(sc) - 1 and sc[idx].get("template") == "outro" and \
+                voice_key(saved.get("text")) != voice_key(sc[idx].get("voice")):
+            row.append(("📌 Это постоянная концовка", f"a|outro|{pid}"))
+        self.ui.send(f"✅ #{pid} фраза {idx + 1} принята{note}", kb(row))
         p = db.get(pid)
         if self._missing(p) is None:
             self._voiced(p)                  # ролик озвучен — на сборку; следующий ролик сам не начинается
@@ -1918,6 +2002,7 @@ class Service:
             row = sheets.add_idea(script.get("title", "Ролик из кадров"), status="Сценарий")
         except Exception as e:
             log.warning("tracker: %s", e)
+        self._fix_outro(script)
         mid = self.ui.send(agent.format_script(script, pid), review_buttons(pid))
         db.update(pid, stage="review", script=script, messages=msgs, review_msg_id=mid, topic=script.get("title", ""),
                   row=row)
@@ -2362,6 +2447,8 @@ class Service:
         if os.path.isdir(vdir):
             keep = {voice_file(v["file_id"]) for p in db.list_stage("approved", "voiced", "rendering", "ready")
                     for v in (p["voices"] or []) if v and v.get("file_id")}
+            if (db.kv_get("outro") or {}).get("file_id"):
+                keep.add(voice_file(db.kv_get("outro")["file_id"]))
             for f in os.listdir(vdir):
                 p = os.path.join(vdir, f)
                 if p not in keep and os.path.isfile(p) and os.path.getmtime(p) < time.time() - 45 * 86400:

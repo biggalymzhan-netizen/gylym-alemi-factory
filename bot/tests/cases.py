@@ -320,7 +320,7 @@ async def t3_handlers(t, E):
                    ("/ютуб", "📮"), ("/youtube", "📮"), ("/памятка", "📸"), ("/memo", "📸"),
                    ("/модель", "🧠"), ("/model fable", "claude-fable"), ("/модель xyz", "Модели:"),
                    ("/модель сброс", "🧠"), ("/автопилот", "🤖"), ("/autopilot 3", "до 3"),
-                   ("/автопилот x", "🤖"), ("/автопилот 2", "до 2"), ("/контроль", "🔍"), ("/review", "🔍"), ("/кэш", "♻️ Кэш сцен"), ("/cache выкл", "выключен"),
+                   ("/автопилот x", "🤖"), ("/автопилот 2", "до 2"), ("/контроль", "🔍"), ("/review", "🔍"), ("/кэш", "♻️ Кэш сцен"), ("/концовка", "концовк"), ("/cache выкл", "выключен"),
                    ("/дорисовать", "🎨"), ("/missing", "🎨"), ("/версия", "🔖"), ("/version", "🔖"),
                    ("/откат", "↩️ К какой версии"), ("/rollback", "↩️"), ("/лог", "📋"), ("/log 5", "📋"),
                    ("/логи", "📋"), ("/logs", "📋"), ("/лог сборка", "🏭"), ("/лог сборка 12", "🏭"),
@@ -2068,3 +2068,61 @@ def t20_autopilot(t, E):
     E.drain_renders()
     t.note("границы сцен из timing.json, статика < 6 с — мелочь, автопилот не крутит те же сцены, "
            "после правки — 1 круг, контролёр своим потоком, превью 15 к/с, /кэш")
+
+
+# ================= 22. постоянная концовка =================
+def t22_outro(t, E):
+    """Концовка записывается один раз (/концовка #N или «📌» под последней фразой) и подставляется во все ролики."""
+    svc, db, net, A = E.svc, E.db, E.net, E.agent
+    E.drain_renders()
+    db.kv_set("outro", None)
+    src = E.mk("ready", voiced=True, video=True)
+    wait_review = E.mk("review")
+    s = copy.deepcopy(db.get(wait_review)["script"])
+    s["scenes"][-1]["voice"] = "Жазылып қой, келесі сұрақта кездесеміз!"      # сценарист написал иначе
+    db.update(wait_review, script=s)
+    k = len(net.tg)
+    svc.outro(f"#{src}")
+    o = db.kv_get("outro") or {}
+    take = db.get(src)["voices"][-1]
+    t.need(o.get("text") == db.get(src)["script"]["scenes"][-1]["voice"] and o.get("file_id") == take["file_id"],
+           f"/концовка #N не сохранила фразу и голос: {o}")
+    t.need(any("Постоянная концовка" in x for x in net.texts(k)), "/концовка #N: нет ответа")
+    t.need(db.get(wait_review)["script"]["scenes"][-1]["voice"] == o["text"],
+           "сценарий, ждущий одобрения, не получил постоянную концовку")
+    t.need("ПОСТОЯННАЯ КОНЦОВКА" in A.system() and o["text"] in A.system(), "сценарист не знает о концовке")
+    # новый сценарий — текст концовки подставляется, после одобрения голос уже есть
+    sc2 = copy.deepcopy(fake.ANSWERS["script"])
+    sc2["scenes"][-1]["voice"] = "Сау бол!"
+    svc._fix_outro(sc2)
+    t.need(sc2["scenes"][-1]["voice"] == o["text"], "новый сценарий: концовка не подставлена")
+    svc.approve(wait_review)
+    p = db.get(wait_review)
+    t.need(p["voices"] and p["voices"][-1] and p["voices"][-1]["file_id"] == o["file_id"],
+           "после одобрения голос концовки не подставлен")
+    t.need(svc._missing(p) == 0, "запись не начинается с первой фразы")
+    # после записи всех фраз, кроме концовки, ролик сразу озвучен
+    voices = list(p["voices"])
+    for i in range(len(voices) - 1):
+        voices[i] = {"file_id": f"v22-{i}", "duration": 3}
+    db.update(wait_review, voices=voices)
+    t.need(svc._missing(db.get(wait_review)) is None, "концовка всё ещё ждёт записи")
+    # кнопка «📌» под последней фразой, если она отличается от сохранённой
+    other = E.mk("approved", part=True)
+    s3 = copy.deepcopy(db.get(other)["script"])
+    s3["scenes"][-1]["voice"] = "Жаңа концовка!"
+    n = len(s3["scenes"])
+    db.update(other, script=s3, voices=[{"file_id": f"o-{i}", "duration": 3} for i in range(n - 1)] + [None])
+    db.kv_set("session", {"queue": [other], "pid": other, "idx": n - 1})
+    k = len(net.tg)
+    svc.on_voice("voice-new-outro", 3)
+    sent = net.sent(k)
+    t.need(any("a|outro|" in json.dumps(x, ensure_ascii=False) for x in sent), "нет кнопки «📌 Это постоянная концовка»")
+    svc.set_outro(other)
+    t.need((db.kv_get("outro") or {}).get("text") == "Жаңа концовка!", "«📌» не сменила концовку")
+    svc.outro("выкл")
+    t.need(not db.kv_get("outro") and "ПОСТОЯННАЯ" not in A.system(), "/концовка выкл не сработала")
+    E.drain_renders()
+    for x in (src, wait_review, other):
+        db.update(x, stage="cancelled")
+    t.note("/концовка #N, сценарии с концовкой, голос после одобрения, «📌», выкл")
