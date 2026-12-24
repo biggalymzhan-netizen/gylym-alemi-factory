@@ -238,6 +238,63 @@
   },
   {
    "template": "scene",
+   "sub": "Жер қисайып тұр: осі еңкейген.",
+   "dur": 4.0,
+   "params": {
+    "backdrop": "space",
+    "zerek": {
+     "emotion": "aha",
+     "pos": "corner"
+    },
+    "items": [
+     {
+      "id": "e",
+      "obj": "earth",
+      "size": "big",
+      "pos": [
+       0.5,
+       0.55
+      ],
+      "tilt": 23,
+      "label": "Жер",
+      "label_pos": "below"
+     },
+     {
+      "id": "ax",
+      "arrow": [
+       [
+        0.44,
+        0.25
+       ],
+       [
+        0.56,
+        0.85
+       ]
+      ],
+      "tip": false,
+      "color": "sun"
+     },
+     {
+      "id": "d",
+      "text": "23",
+      "style": "label",
+      "pos": [
+       0.78,
+       0.6
+      ]
+     }
+    ],
+    "actions": [
+     {
+      "at": "осі",
+      "do": "pulse",
+      "id": "e"
+     }
+    ]
+   }
+  },
+  {
+   "template": "scene",
    "sub": "Су суыса, мұзға айналады. Мұз өзгереді, айналады, жылжиды. Дұрыс!",
    "dur": 7.6,
    "params": {

@@ -34,10 +34,13 @@ SCENE_DOC = """- scene — КОНСТРУКТОР. Собирает любую �
      "contains": "drop" — крошечные частицы внутри (облако из капель, вещество из атомов); их показывает лупа и луч,
      "appear": "слово из фразы" | "40%" | "2с" — когда появиться (по умолчанию сразу),
      "how": "pop|fade|grow|draw|fly-left|fly-right|fly-up|fly-down|fall",
-     "motion": "auto|none|float|spin|pulse|wobble|drift|shake|fall|rise|blink|orbit:c"}}
+     "motion": "auto|none|float|spin|pulse|wobble|drift|shake|fall|rise|blink|orbit:c",
+     "tilt": 23}}            # наклон предмета в градусах, плюс — верх вправо
      (fall/rise с count — дождь, снег, пузырьки; orbit:c — кружит вокруг c)
    {{"id": "t", "text": "Жүздеген тонна!", "style": "title|big|label|card", "color": "sun|white|blue|green|coral|warm|glow", "pos": "top"}}
-   {{"id": "a", "arrow": ["c", "d"], "label": "...", "curved": true}} — стрелка от c к d
+   {{"id": "a", "arrow": ["c", "d"] или [[0.44, 0.25], [0.56, 0.85]], "label": "...", "curved": true,
+     "tip": false}} — стрелка от c к d; вместо id можно координаты (ось, граница, уровень),
+     tip: false — линия без наконечника
    {{"id": "r", "ray": ["sun", "c"], "mode": "scatter|pass|plain"}} — луч света к c (если элемента sun нет — солнце появится само)
    {{"id": "f", "media": 12, "size": "normal|big|huge", "tilt": -3, "from": 0, "label": "..."}} — РЕАЛЬНОЕ фото/видео автора
      «открыткой» на ночном фоне (белые поля, лёгкий наклон; видео играет без звука, фото плавно наезжает)
@@ -454,7 +457,7 @@ KNOWN_PARAMS = {
 }
 ITEM_KEYS = {"id", "obj", "text", "arrow", "ray", "size", "pos", "count", "spread", "label", "label_pos", "contains",
              "appear", "how", "motion", "style", "color", "curved", "mode", "media", "tilt", "from", "move", "focus",
-             "mark", "at"}
+             "mark", "at", "tip"}
 MEDIA_KEYS = {"id", "move", "focus", "from", "fit"}
 ACTION_KEYS = {"at", "do", "id", "to", "k", "size", "with", "count", "value", "text", "dur", "turns", "inside", "spread"}
 VERBS = {"show", "hide", "move", "grow", "shrink", "scale", "spin", "shake", "pulse", "flash", "highlight", "cross",

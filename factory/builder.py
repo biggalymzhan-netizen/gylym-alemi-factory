@@ -12,9 +12,11 @@ params:
      "label": "подпись", "label_pos": "below|above|left|right",
      "contains": "drop",            # крошечные частицы внутри (для лупы и рассеяния света)
      "appear": "слово" | "40%" | "2с" | "start", "how": "pop|fade|grow|draw|fly-left|fly-right|fly-up|fly-down|fall",
-     "motion": "auto|none|float|spin|pulse|wobble|drift|shake|fall|rise|blink|orbit:c"},
+     "motion": "auto|none|float|spin|pulse|wobble|drift|shake|fall|rise|blink|orbit:c",
+     "tilt": 23},           # tilt — наклон предмета в градусах, плюс — верх вправо
     {"id": "t", "text": "Жүздеген тонна!", "style": "title|big|label|card", "color": "sun", "pos": "top"},
-    {"id": "a", "arrow": ["c", "d"], "label": "...", "curved": true, "color": "sun"},
+    {"id": "a", "arrow": ["c", "d"] | [[0.5, 0.2], [0.5, 0.8]] (можно координаты вместо id),
+     "label": "...", "curved": true, "tip": false (линия без наконечника: ось, граница), "color": "sun"},
     {"id": "r", "ray": ["s", "c"], "mode": "scatter|pass|plain"}
   ],
   "actions": [
@@ -93,6 +95,12 @@ def color_of(name, default=WHITE):
 
 
 # ---------------- элемент ----------------
+def sp_tilt(spec):
+    """Наклон элемента из сценария, если он задан."""
+    v = spec.get("tilt")
+    return None if v in (None, "") else v
+
+
 class Item:
     def __init__(self, spec, n):
         self.spec = spec
@@ -111,6 +119,7 @@ class Item:
         self.field = self.under = self.pattern = self.tiny_at = None
         self.lens_rest = None
         self.extra = VGroup()        # крестики, галочки, рамки — тоже двигаются с элементом
+        self.tilt = 0                # наклон предмета в градусах (ось Земли, падающая башня)
 
     @property
     def mob(self):
@@ -307,11 +316,25 @@ class Builder:
                     it.visual = VGroup(make_text(spec))
                 elif it.kind == "media":
                     self.make_media(it)
+                if it.kind in ("obj", "text") and sp_tilt(spec) is not None:
+                    self.tilt_item(it, sp_tilt(spec))
             except Exception as e:
                 self.warn(f"элемент {it.id}: {e}")
                 continue
             self.items.append(it)
             self.by_id[it.id] = it
+
+    def tilt_item(self, it, deg):
+        """Наклонить предмет на N градусов: плюс — верх вправо. Подпись не наклоняется."""
+        try:
+            d = max(-90.0, min(90.0, float(deg)))
+        except (TypeError, ValueError):
+            self.warn(f"элемент {it.id}: наклон «{deg}» — нужно число градусов")
+            return
+        if abs(d) < 0.5:
+            return
+        it.visual.rotate(-d * DEGREES)
+        it.tilt = d
 
     def make_obj(self, it):
         sp = it.spec
@@ -779,6 +802,12 @@ class Builder:
         else:
             self.warn(f"элемент {it.id}: движение «{mo}» неизвестно")
 
+    def arrow_end(self, e):
+        """Конец стрелки: id элемента или координаты [x, y] в долях зоны."""
+        if isinstance(e, (list, tuple)) and len(e) == 2:
+            return self.anchor(list(e))
+        return self.by_id.get(str(e))
+
     def endpoints(self, a, b):
         ba, bb = a.box(), b.box()
         ca, cb = bcenter(ba), bcenter(bb)
@@ -798,22 +827,29 @@ class Builder:
         s = self.s
         if it.kind == "arrow":
             ids = it.spec.get("arrow") or []
-            if len(ids) != 2 or ids[0] not in self.by_id or ids[1] not in self.by_id:
-                self.warn(f"стрелка {it.id}: нужны два существующих элемента")
+            ends = [self.arrow_end(e) for e in ids] if len(ids) == 2 else []
+            if len(ends) != 2 or any(e is None for e in ends):
+                self.warn(f"стрелка {it.id}: нужны два элемента или координаты вида [0.5, 0.8]")
                 it.shown = True
                 return
-            a, b = self.by_id[ids[0]], self.by_id[ids[1]]
+            a, b = ends
             for x in (a, b):
-                if not x.shown:
+                if isinstance(x, Item) and not x.shown:
                     self.appear(x)
-            p0, p1 = self.endpoints(a, b)
+            if isinstance(a, Item) and isinstance(b, Item):
+                p0, p1 = self.endpoints(a, b)
+            else:   # хотя бы один конец — точка на экране: от края предмета не отступаем
+                p0 = bcenter(a.box()) if isinstance(a, Item) else a
+                p1 = bcenter(b.box()) if isinstance(b, Item) else b
             col = color_of(it.spec.get("color"), SUN)
             if it.spec.get("curved"):
                 ar = CurvedArrow(p0, p1, angle=-PI / 3, color=col, stroke_width=10)
+            elif it.spec.get("tip") is False:      # просто линия: ось вращения, граница, уровень
+                ar = Line(p0, p1, color=col, stroke_width=10)
             else:
                 ar = Arrow(p0, p1, buff=0, color=col, stroke_width=12, max_tip_length_to_length_ratio=0.3)
             it.visual = VGroup(ar)
-            anims = [GrowArrow(ar) if not it.spec.get("curved") else Create(ar)]
+            anims = [Create(ar) if it.spec.get("curved") or it.spec.get("tip") is False else GrowArrow(ar)]
             if it.spec.get("label"):
                 mid = (p0 + p1) / 2
                 n = np.array([-(p1 - p0)[1], (p1 - p0)[0], 0])
