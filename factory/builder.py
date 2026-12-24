@@ -112,6 +112,7 @@ class Item:
         self.visual = VGroup()       # сам предмет (или его копии)
         self.copies = []             # отдельные копии при count > 1
         self.label = None
+        self.label_str = ""
         self.shown = False
         self.attached = []           # элементы «внутри»/«рядом», которые едут вместе с этим
         self.host = None
@@ -212,6 +213,7 @@ class Builder:
         self.t0 = s.renderer.time
         self.rnd = random.Random(5)
         self.obstacles = []
+        self.audit_seen = set()
 
     def warn(self, msg):
         S.warn(f"сцена {self.scene_no}: {msg}")
@@ -356,6 +358,7 @@ class Builder:
         it.name = name
         if sp.get("label"):
             it.label = label_text(str(sp["label"]), size=LOOK["label_size"], max_w=6.5)
+            it.label_str = str(sp["label"])
             self.place_label(it)
         if sp.get("contains"):
             if OBJ.exists(sp["contains"]):
@@ -375,6 +378,7 @@ class Builder:
         it.name = "media"
         if sp.get("label"):
             it.label = label_text(str(sp["label"]), size=LOOK["label_size"], max_w=6.5)
+            it.label_str = str(sp["label"])
             self.place_label(it)
 
     def make_mark(self, it):
@@ -855,6 +859,7 @@ class Builder:
                 n = np.array([-(p1 - p0)[1], (p1 - p0)[0], 0])
                 n = n / (np.linalg.norm(n) or 1)
                 it.label = label_text(str(it.spec["label"]), size=46, max_w=3.6).move_to(mid + n * 0.55)
+                it.label_str = str(it.spec["label"])
                 anims.append(FadeIn(it.label))
             s.play(*anims, run_time=0.55)
         else:
@@ -1064,6 +1069,7 @@ class Builder:
             self.bubble = bub
         elif do == "label":
             new = label_text(str(a.get("text", "")), size=LOOK["label_size"], max_w=6.5)
+            it.label_str = str(a.get("text", ""))
             if it.label is None:
                 it.label = new
                 self.place_label(it)
@@ -1089,6 +1095,98 @@ class Builder:
             self.warn(f"действие «{do}» неизвестно")
 
     # ---------- главный проход ----------
+    # ---------- контроль кадра ----------
+    # Только смотрит и сообщает. Ничего не двигает и не перекрашивает:
+    # пока это замер, а не лечение. Найденное уходит в warnings.json.
+
+    AUDIT_PART = 0.25        # какая доля площади надписи должна быть перекрыта, чтобы считать это браком
+    AUDIT_EDGE = 0.05        # допуск по краю кадра
+    AUDIT_CONTRAST = 4.5     # минимальный контраст надписи к фону (норма WCAG AA)
+
+    def _flag(self, msg):
+        if msg in self.audit_seen:
+            return
+        self.audit_seen.add(msg)
+        S.layout_warn(f"сцена {self.scene_no}, {self.now():.1f}с: {msg}")
+
+    def _audit_texts(self):
+        """Видимые надписи: подписи предметов, текстовые элементы, подписи стрелок."""
+        out = []
+        for it in self.items:
+            if not it.shown:
+                continue
+            if it.kind == "text":
+                out.append((it, box(it.visual), str(it.spec.get("text", ""))[:30], it.visual))
+            if it.label is not None:
+                out.append((it, box(it.label), (it.label_str or "подпись")[:30], it.label))
+        return out
+
+    def _audit_solids(self):
+        out = []
+        for it in self.items:
+            if it.shown and it.kind in ("obj", "media") and len(it.visual):
+                out.append((it, box(it.visual)))
+        return out
+
+    def _out_of_frame(self, b):
+        e = self.AUDIT_EDGE
+        return b[0] < ZONE[0] - e or b[2] > ZONE[2] + e or b[1] < ZONE[1] - e or b[3] > ZONE[3] + e
+
+    @staticmethod
+    def _luma_rgb(rgb):
+        def f(u):
+            u = float(u)
+            return u / 12.92 if u <= 0.03928 else ((u + 0.055) / 1.055) ** 2.4
+        r, g, b = rgb[0], rgb[1], rgb[2]
+        return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b)
+
+    @classmethod
+    def _luma(cls, c):
+        return cls._luma_rgb(color_to_rgb(c)[:3])
+
+    def _contrast(self, mob, b):
+        """Контраст надписи к фону под ней. Фон — градиент, берём цвет на её высоте."""
+        try:
+            leaves = [l for l in _leaves(mob) if isinstance(l, VMobject)]
+            if not leaves:
+                return None
+            fg = leaves[0].get_fill_color() if leaves[0].get_fill_opacity() > 0.1 else leaves[0].get_stroke_color()
+            k = (bcenter(b)[1] - ZONE[1]) / max(ZONE[3] - ZONE[1], 0.01)
+            k = min(1.0, max(0.0, k))
+            top = color_to_rgb(LOOK["bg_top"])[:3]
+            bot = color_to_rgb(LOOK["bg_bottom"])[:3]
+            bg = [bot[i] + (top[i] - bot[i]) * k for i in range(3)]
+            a, z = self._luma(fg), self._luma_rgb(bg)
+            hi, lo = max(a, z), min(a, z)
+            return (hi + 0.05) / (lo + 0.05)
+        except Exception:
+            return None
+
+    def audit(self):
+        texts, solids = self._audit_texts(), self._audit_solids()
+        for i, (it, b, s_, mob) in enumerate(texts):
+            area = max((b[2] - b[0]) * (b[3] - b[1]), 0.01)
+            for jt, c, t_, _m in texts[i + 1:]:
+                if overlap(b, c) / area > self.AUDIT_PART:
+                    self._flag(f"надписи «{s_}» и «{t_}» налезают друг на друга")
+            for jt, c in solids:
+                if jt is it:
+                    continue
+                if overlap(b, c) / area > self.AUDIT_PART:
+                    self._flag(f"надпись «{s_}» легла на предмет «{jt.id}»")
+            if it.label is mob and len(it.extra) and overlap(b, box(it.extra)) / area > self.AUDIT_PART:
+                self._flag(f"пометка перечёркивает надпись «{s_}»")
+            if self._out_of_frame(b):
+                self._flag(f"надпись «{s_}» вылезла за кадр")
+            k = self._contrast(mob, b)
+            if k is not None and k < self.AUDIT_CONTRAST:
+                self._flag(f"надпись «{s_}» плохо видна на фоне (контраст {k:.1f} при норме {self.AUDIT_CONTRAST:.1f})")
+        for it, b in solids:
+            if self._out_of_frame(b):
+                self._flag(f"предмет «{it.id}» обрезан краем кадра")
+        if not texts and not solids and self.now() > 1.0:
+            self._flag("в кадре нет ни одного предмета и ни одной надписи")
+
     def run(self):
         self.backdrop()
         self.setup_zerek()
@@ -1125,6 +1223,14 @@ class Builder:
             except Exception as e:
                 what = x.id if kind == "appear" else x.get("do")
                 self.warn(f"«{what}» не получилось: {e}")
+            try:
+                self.audit()
+            except Exception as e:
+                self.warn(f"контроль кадра не отработал: {e}")
+        try:
+            self.audit()
+        except Exception as e:
+            self.warn(f"контроль кадра не отработал: {e}")
         return self.now()
 
 

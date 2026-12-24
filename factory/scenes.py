@@ -22,9 +22,19 @@ register_fonts()
 WARNINGS = []          # что завод не понял в сценарии — бот покажет автору и добавит в /дорисовать
 
 
+LAYOUT = []            # замечания контроля кадра: наложения, обрезка, контраст — отдельно от WARNINGS,
+                       # чтобы не ронять автотесты и не смешиваться с «завод не понял»
+
+
 def warn(msg):
     if msg not in WARNINGS:
         WARNINGS.append(msg)
+
+
+def layout_warn(msg):
+    if msg not in LAYOUT:
+        LAYOUT.append(msg)
+        print("КАДР: " + msg, flush=True)        # видно в «/лог сборка»
 
 
 def _sticker(svg, height):
@@ -858,6 +868,11 @@ class Short(Scene):
             from . import icons as _ICONS       # значки, подобранные «по догадке», — тоже предупреждение
             json.dump(WARNINGS + _ICONS.guess_warnings(), open(out, "w", encoding="utf-8"),
                       ensure_ascii=False)
+        except Exception:
+            pass
+        try:
+            out = os.path.join(os.environ.get("BUILD_DIR", "build"), "layout.json")
+            json.dump(LAYOUT, open(out, "w", encoding="utf-8"), ensure_ascii=False)
         except Exception:
             pass
         try:
