@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import traceback
+import uuid
 
 from . import agent, compilation, config as C, curriculum, db, dl, ideas, logbuf, media, publish, review, sheets, stock
 from factory import look as LOOK
@@ -1290,8 +1291,10 @@ class Service:
                 return self._render_compilation(pid)
             db.kv_set(f"hold_{pid}", None)
             db.update(pid, stage="rendering")
-        work = os.path.join(C.DATA, "build", f"{pid}-{kind}")
-        shutil.rmtree(work, ignore_errors=True)
+        # Своя папка на каждую сборку. Раньше имя было {pid}-{kind}, и параллельная сборка
+        # или закончившаяся проверка превью того же ролика стирала папку вместе с job.json
+        # («сборка упала: FileNotFoundError ... job.json», 21.12.2026).
+        work = os.path.join(C.DATA, "build", f"{pid}-{kind}-{uuid.uuid4().hex[:8]}")
         os.makedirs(work, exist_ok=True)
         job_path = os.path.join(work, "job.json")
         made = self.build_print(p)          # с какой версией сценария и голоса собираем

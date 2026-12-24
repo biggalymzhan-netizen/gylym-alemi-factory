@@ -103,6 +103,11 @@ CAPABILITIES = f"""ШАБЛОНЫ СЦЕН (template → params):
 2) БИБЛИОТЕКА из 1280 значков в цветах канала: "icon:<английское слово>" — icon:leaf, icon:alarm clock, icon:volcano,
    icon:tree, icon:apple, icon:brain, icon:microbe… Подходит почти любой предмет, животное, еда, часть тела, прибор.
    Частые: {{ICONS}}.
+Список выше — только частые; в библиотеке есть ещё около 1100 значков, которых ты не видишь. Не пиши «значка нет»
+и не подставляй взамен другой предмет, пока не попробовал: просто назови нужное английское слово
+(icon:oil_drum, icon:seal, icon:office_building). Завод найдёт его сам, а если не найдёт — сам предупредит автора.
+В "missing" пиши только то, чего в библиотеке значков действительно быть не может (составная картинка, схема,
+предмет в особом состоянии), а не «вдруг такого значка нет».
 Если подходящего нет — "question" и запиши в "missing", чего не хватило.
 РАЗМЕР: "size"/"sizes": tiny, small, normal, big (в конструкторе ещё huge). Маленький по смыслу предмет (тамшы, кристалл, атом)
 рядом с большим — делай small или tiny, чтобы картинка не спорила со словами.
@@ -795,7 +800,7 @@ def _patch_schema():
     p = SCRIPT_SCHEMA["properties"]
     return {"type": "object", "properties": {
         "changed": {"type": "array", "items": sc}, "missing": p["missing"], "look_request": p["look_request"],
-        "stock": p["stock"], "note": {"type": "string"},
+        "stock": p["stock"], "note": {"type": "string"}, "fact_check": p["fact_check"],
         "restructure": {"type": "boolean", "description": "true — для правки нужно добавить, убрать или переставить "
                                                           "сцены (тогда changed пустой)"}},
         "required": ["changed", "missing", "look_request", "stock", "note", "restructure"]}
@@ -807,7 +812,9 @@ PATCH_TAIL = ("\n\nВерни ТОЛЬКО изменённые сцены в ch
               "убрать кадр со сцены — media.id = \"none\". Добавлять, убирать и переставлять сцены нельзя: если без "
               "этого правку не сделать — restructure: true и пустой changed. note — что сделал, коротко по-русски.")
 PATCH_TEXT = ("\n\nЭто правка ТЕКСТА сценария. Меняй voice (и картинку, если нужно) только в тех сценах, которых "
-              "касается просьба; остальные фразы не трогай ни на слово — к ним уже может быть записан голос.")
+              "касается просьба; остальные фразы не трогай ни на слово — к ним уже может быть записан голос."
+              "\n\nЕсли правка меняет факты, числа или формулировки — верни fact_check заново и целиком, "
+              "по всему ролику, на русском. Если факты не изменились — fact_check не присылай.")
 
 
 def _patch(script, request, remarks=(), visual=True):
@@ -855,6 +862,8 @@ def _patch(script, request, remarks=(), visual=True):
         raise ValueError("changed без номеров сцен")
     for k in ("missing", "look_request", "stock"):
         new[k] = obj.get(k) or ([] if k != "look_request" else "")
+    if isinstance(obj.get("fact_check"), str) and obj["fact_check"].strip():
+        new["fact_check"] = obj["fact_check"]      # иначе в пакет публикации уходит проверка старой версии
     res = parse_script(decode_script(new))
     LAST_CHANGED.n = sorted(set(nums))
     return res

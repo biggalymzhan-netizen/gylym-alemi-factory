@@ -76,44 +76,66 @@ def _norm(s):
     return re.sub(r"[^a-z0-9]+", "_", str(s).lower()).strip("_")
 
 
-def resolve(word):
-    """Слово → имя файла значка (slug) или None."""
+# подбор «по догадке»: имя не совпало, значок нашёлся по ключевым словам или по куску слова.
+# Так труба (pipe) превращалась во флейту, а бона (boom) — в столкновение, и никто об этом не узнавал.
+GUESS_KINDS = ("keyword", "prefix", "substring", "plural")
+GUESSES = []           # [(что просили, что подобрали, как)] — завод кладёт их в warnings.json
+
+
+def resolve_info(word):
+    """Слово → (имя файла значка или None, как подобрали)."""
     w = str(word or "")
     if w.lower().startswith("icon:"):
         w = w[5:]
     q = _norm(w)
     if not q:
-        return None
+        return None, None
     idx = index()
     slugs = [e["slug"] for e in idx]
     if q in slugs:
-        return q
+        return q, "exact"
     if q in ALIASES and ALIASES[q] in slugs:
-        return ALIASES[q]
+        return ALIASES[q], "alias"
     words = q.split("_")
     # 1) все слова запроса — целые слова в имени (maple_leaf для «maple leaf»)
     full = [s for s in slugs if all(x in s.split("_") for x in words)]
     if full:
-        return min(full, key=len)
+        return min(full, key=len), "words"
     # 2) по ключевым словам значка
     kw = [e["slug"] for e in idx if all(any(x == k.lower() or x in re.split(r"[\s-]+", k.lower())
                                              for k in e.get("keywords", [])) for x in words)]
     if kw:
-        return min(kw, key=len)
+        return min(kw, key=len), "keyword"
     # 3) имя начинается с запроса, 4) содержит запрос
     starts = [s for s in slugs if s.startswith(q)]
     if starts:
-        return min(starts, key=len)
+        return min(starts, key=len), "prefix"
     part = [s for s in slugs if q in s]
     if part:
-        return min(part, key=len)
+        return min(part, key=len), "substring"
     # множественное число → единственное (leaves → leaf, berries → berry)
     for a, b in (("ies", "y"), ("ves", "f"), ("es", ""), ("s", "")):
         if q.endswith(a) and len(q) > len(a) + 2:
-            r = resolve(q[: -len(a)] + b)
+            r, _how = resolve_info(q[: -len(a)] + b)
             if r:
-                return r
-    return None
+                return r, "plural"
+    return None, None
+
+
+def resolve(word):
+    """Слово → имя файла значка (slug) или None. Неточный подбор записывается в GUESSES."""
+    slug, how = resolve_info(word)
+    if slug and how in GUESS_KINDS:
+        item = (str(word), slug, how)
+        if item not in GUESSES:
+            GUESSES.append(item)
+    return slug
+
+
+def guess_warnings():
+    """Человеческие предупреждения о неточно подобранных значках."""
+    return [f"значок «{w}» в библиотеке не нашёлся — показан «{s}»; если это не тот предмет, "
+            f"поищи другое слово или закажи кадр" for w, s, _ in GUESSES]
 
 
 def path(slug):

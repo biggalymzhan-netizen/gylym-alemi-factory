@@ -855,7 +855,9 @@ class Short(Scene):
             self.wait(0.3)
         try:
             out = os.path.join(os.environ.get("BUILD_DIR", "build"), "warnings.json")
-            json.dump(WARNINGS, open(out, "w", encoding="utf-8"), ensure_ascii=False)
+            from . import icons as _ICONS       # значки, подобранные «по догадке», — тоже предупреждение
+            json.dump(WARNINGS + _ICONS.guess_warnings(), open(out, "w", encoding="utf-8"),
+                      ensure_ascii=False)
         except Exception:
             pass
         try:
